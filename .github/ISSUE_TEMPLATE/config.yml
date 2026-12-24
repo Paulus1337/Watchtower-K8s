@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/Paulus1337/Watchtower-K8s/security/advisories/new
+    about: Report privately. Never post credentials, tokens or internal host names in public issues.

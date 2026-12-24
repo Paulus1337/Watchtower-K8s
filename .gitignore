@@ -1,0 +1,7 @@
+/target/
+/tests/
+*.profraw
+*.log
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<title>Watchtower-K8s</title>
+<defs>
+<path id="grip" d="M236 108c8-4 13-11 13-19 0-9-7-17-6-27 1-12 25-12 26 0 1 10-6 18-6 27 0 8 5 15 13 19z"/>
+<clipPath id="ring"><circle cx="256" cy="268" r="143"/></clipPath>
+</defs>
+<path fill="#326ce5" stroke="#326ce5" stroke-width="40" stroke-linejoin="round" d="M256 32L440.5 120.9L486.1 320.5L358.4 480.6L153.6 480.6L25.9 320.5L71.5 120.9z"/>
+<g fill="#fff"><use href="#grip"/><use href="#grip" transform="rotate(51.43 256 268)"/><use href="#grip" transform="rotate(102.86 256 268)"/><use href="#grip" transform="rotate(154.29 256 268)"/><use href="#grip" transform="rotate(205.71 256 268)"/><use href="#grip" transform="rotate(257.14 256 268)"/><use href="#grip" transform="rotate(308.57 256 268)"/></g>
+<circle cx="256" cy="268" r="154" fill="#406172" stroke="#fff" stroke-width="26"/>
+<g clip-path="url(#ring)">
+<path fill="#b9cbd3" d="M256 214L106 176v92l150-38 150 38v-92z"/>
+<path fill="#003344" d="M256 148l68 40H188z"/>
+<path fill="#ffd34d" d="M243 202h26l5 46h-36z"/>
+<path fill="none" stroke="#fff" stroke-width="6" d="M201 246v-55h110v55M236 191v55M276 191v55"/>
+<path fill="#fff" d="M198 244h116v20H198z"/>
+<path fill="none" stroke="#003344" stroke-width="5" d="M169 264v-17h174v17M201 247v17M236 247v17M276 247v17M311 247v17"/>
+<path fill="#003344" d="M162 262h188l-36 22H198z"/>
+<path fill="#fff" d="M196 284h120l22 130H174z"/>
+<path fill="#003344" d="M191 312h130l5 30H186zM181 370h150l8 44H173z"/>
+</g>
+</svg>

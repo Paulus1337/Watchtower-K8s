@@ -1,0 +1,14 @@
+name: Feature request
+description: Suggest an improvement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Do not include credentials, tokens or private names.
+  - type: textarea
+    id: request
+    attributes:
+      label: What would you like?
+      description: Describe the problem you want to solve and how you would like it to work.
+    validations:
+      required: true

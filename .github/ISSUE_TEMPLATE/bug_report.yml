@@ -1,0 +1,50 @@
+name: Bug report
+description: Something does not work as expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy first.** Issues are public. Never paste registry credentials, tokens, kubeconfig files, Secrets or internal host names. Replace private image and host names with made-up ones.
+
+        Security problems? Report them privately instead: see the [security policy](https://github.com/Paulus1337/Watchtower-K8s/security/policy).
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Watchtower-K8s version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: cluster
+    attributes:
+      label: Kubernetes version, distribution and container runtime
+      placeholder: "1.37, MicroK8s, containerd 2.1"
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: The workload
+      description: Kind, the image line, imagePullPolicy and the watchtower-k8s annotations, including watchtower-k8s/state. Remove anything private.
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and Events
+      description: The log lines of Watchtower-K8s for that workload and the output of kubectl describe for it. Remove anything private.
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed credentials, tokens and private names from everything in this issue.
+          required: true

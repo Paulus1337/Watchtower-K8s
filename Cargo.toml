@@ -1,0 +1,33 @@
+[package]
+name = "watchtower-k8s"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Follows the digest of the image tags your Kubernetes workloads use and rolls them when the image is new"
+license = "MIT"
+repository = "https://github.com/Paulus1337/Watchtower-K8s"
+publish = false
+
+[lib]
+name = "watchtower_k8s"
+path = "src/lib.rs"
+
+[[bin]]
+name = "watchtower-k8s"
+path = "src/main.rs"
+
+[dependencies]
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "ring"] }
+ring = "=0.17.14"
+webpki-root-certs = "=1.0.12"
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
+signal-hook = { version = "=0.4.6", default-features = false }
+base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
