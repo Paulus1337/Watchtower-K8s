@@ -84,8 +84,8 @@ pub fn mark(workload: &Workload, now: u64) -> String {
 pub fn patch(workload: &Workload, state: &str, roll: Option<&Roll>) -> String {
     let template = roll.map(|roll| {
         let pins = |init: bool| -> Value {
-            let placed = |name: &String| workload.containers.iter().any(|part| part.name == *name && part.init == init);
-            let pins = roll.pins.iter().filter(|(name, _)| placed(name));
+            let parts = workload.containers.iter().filter(|part| part.init == init);
+            let pins = parts.filter_map(|part| roll.pins.iter().find(|(name, _)| *name == part.name));
             pins.map(|(name, image)| json!({"name": name, "image": image})).collect()
         };
         let notes = json!({"annotations": {RESTARTED_AT: roll.mark, IMAGES: roll.images}});
