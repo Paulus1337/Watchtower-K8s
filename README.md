@@ -653,7 +653,7 @@ gh attestation verify "oci://$IMAGE" --repo Paulus1337/Watchtower-K8s \
   --signer-workflow Paulus1337/Watchtower-K8s/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
-The first command checks the signature and the version in it, the second the build provenance. With `--predicate-type https://cyclonedx.org/bom` the second one checks the list of components (SBOM). There is no `latest` tag. `X.Y.Z` is one release, and `X.Y` moves with its patch releases. The same images, with the same digests, are on Docker Hub as `docker.io/paulus1337/watchtower-k8s`.
+The first command checks the signature and the version in it, the second the build provenance. With `--predicate-type https://cyclonedx.org/bom` the second one checks the list of components (SBOM). There is no `latest` tag. `X.Y.Z` is one release, and `X.Y` moves with its patch releases. The same images, with the same digests, are on Docker Hub as `docker.io/paulus1337/watchtower-k8s`; their signatures are only on ghcr.io.
 
 **Limits you should know:**
 
