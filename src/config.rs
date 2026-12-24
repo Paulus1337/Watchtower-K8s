@@ -85,11 +85,18 @@ const PROBE: &str = "live or ready";
 const LEVEL: &str = "debug, info, warn or error";
 const HIDDEN: &str = "a value (not shown)";
 
-const FLAGS: [(&str, bool, &str, Set); 25] = [
+const FLAGS: [(&str, bool, &str, Set); 26] = [
     ("interval", false, SPAN, |config, text| span(text, 60, YEAR).map(|value| config.interval = value)),
     ("run-once", true, SWITCH, |config, text| switch(text).map(|value| config.run_once = value)),
     ("all", true, SWITCH, |config, text| switch(text).map(|value| config.all = value)),
     ("namespaces", false, NAMESPACE, |config, text| list(text, namespace).map(|value| config.namespaces = value)),
+    ("system-namespaces", true, SWITCH, |config, text| {
+        switch(text).map(|value| {
+            if value {
+                config.exclude_namespaces.clear()
+            }
+        })
+    }),
     ("exclude-namespaces", false, NAMESPACE, |config, text| {
         let all = format!("{},{text}", config.exclude_namespaces.join(","));
         list(&all, namespace).map(|value| config.exclude_namespaces = value)

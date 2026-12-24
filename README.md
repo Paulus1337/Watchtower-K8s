@@ -15,7 +15,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Paulus1337/Watchtower-K8s?style=flat-square" alt="License: MIT"></a>
 </p>
 
-Tags such as `latest`, `stable` or `16` move: the publisher pushes a new image and the tag points to it, but your pods keep running the old one. Watchtower-K8s asks the registries every hour which image the tags of your apps point to now. When an image is new, it pulls it on your nodes first, then replaces the pods with a normal Kubernetes rollout, and checks that the app really comes up again. `imagePullPolicy: Always` and restarts by hand are no longer needed for that.
+Tags such as `latest`, `stable`, `main` or `16` move: the publisher pushes a new image and the tag points to it, but your pods keep running the old one. Watchtower-K8s asks the registries every hour which image the tags of your apps point to now. When an image is new, it pulls it on your nodes first, then replaces the pods with a normal Kubernetes rollout, and checks that the app really comes up again. Your manifests keep their plain tags and the pull policy that you choose, `IfNotPresent` or `Always`. Restarts by hand are no longer needed.
 
 It is made for small and home clusters.
 
@@ -29,6 +29,7 @@ It is made for small and home clusters.
 It does:
 
 - **Find your apps by itself.** Every Deployment and DaemonSet is followed, with all its containers and init containers. You opt out what you do not want.
+- **Follow any tag**: `latest`, `stable`, `edge`, `main`, `dev`, `unstable`, `16` or any other name, with both pull policies.
 - **Wait a day.** A new image is used 24 hours after it was first seen, so that a publisher has time to withdraw a broken one.
 - **Pull before it restarts.** The new image is brought to the nodes while your app keeps running. When it cannot be pulled, nothing is restarted.
 - **Go one app at a time**, check that every pod that ran before runs again, and leave the other apps of a namespace alone when an update there went wrong.
@@ -38,7 +39,8 @@ It never:
 
 - picks another tag: `1.27` stays `1.27`, also when `1.28` exists;
 - updates a StatefulSet, often a database, unless you ask for it. New images are only reported;
-- touches `kube-system`, `kube-public` and `kube-node-lease`, unless you name them in `--namespaces`, or updates itself (its own Deployment says `enable: "false"`);
+- touches the core apps in `kube-system`, `kube-public` and `kube-node-lease`, unless you ask for it with `--system-namespaces` or name them in `--namespaces`;
+- updates itself: its own Deployment says `enable: "false"`;
 - goes back by itself, or fights you when you go back;
 - opens a port that another pod can reach, unless you ask for it: it only makes connections itself;
 - keeps a database, writes a file, reads your Secrets (unless you allow it by name) or sends anything about you anywhere.
@@ -87,14 +89,18 @@ When its pods run the newest image already, nothing happens. Go back to the defa
 
 ## Which apps are updated
 
+The name of the tag does not matter: `latest`, `stable`, `edge`, `main`, `dev`, `unstable`, `16`, `1.27` and every other name are followed in the same way, and an image without a tag is `latest`. The pull policy is your choice. The controller works with both and never changes it.
+
 | App | What happens with a new image |
 | --- | --- |
-| Deployment or DaemonSet whose containers have `imagePullPolicy: Always` (the default for the tag `latest` and for no tag) | Its pods are replaced, as after `kubectl rollout restart`. |
-| Deployment or DaemonSet with `imagePullPolicy: IfNotPresent` (the default for every other tag) | The digest of the new image is written behind the tag, for example `nginx:1.27@sha256:4f3c...`. Without it a node would start the old image again that it already has. The tag stays the one that is followed. |
+| Deployment or DaemonSet with `imagePullPolicy: IfNotPresent` | The digest of the new image is written behind the tag, in the cluster only, for example `nginx:latest@sha256:4f3c...`. Without it a node would start the old image again that it already has. The tag stays the one that is followed. |
+| Deployment or DaemonSet with `imagePullPolicy: Always` | Its pods are replaced, as after `kubectl rollout restart`. The image field stays as it is. |
 | StatefulSet | It is only reported, because many are databases that want a backup first. `watchtower-k8s/enable: "true"` has it updated as well. Make your backup before you set that: a new image that was reported more than a day ago is used in the next run. |
 | DNS server (a container port 53) with `imagePullPolicy: Always` | It is only reported: a node that uses this DNS server cannot pull anything while it restarts. With `IfNotPresent` it is updated like every other app, because the image is pulled first and is then on the nodes that run it now, up to 8 of them. Where that pull is not possible (`--pull-first=false`, or the cluster refuses it), it is only reported as well. With the strategy `Recreate` it may start on another node, and that one cannot pull the image while the DNS server is down: bind it to its node, or set `watchtower-k8s/monitor-only: "true"`. Set that as well for a DNS server on more than 8 nodes. |
 | `imagePullPolicy: Never`, an image that you pinned by digest yourself, a workload that belongs to an operator | It is left alone. |
 | Jobs, CronJobs, single pods, custom resources | They are not followed. |
+
+When your manifest has no pull policy, Kubernetes fills in `Always` for `latest` and for no tag, and `IfNotPresent` for every other tag. Which one suits an app is in [Limits and questions](#limits-and-questions).
 
 Annotations on the workload change this per app, flags of the controller for all apps: see [Settings](#settings).
 
@@ -124,7 +130,7 @@ The old digest is also in the state annotation (`previous`) and, as `old`, in th
 
 For apps with `IfNotPresent`, `kubectl rollout undo` works as well, and after a **failed** update so does applying your own manifest again (`kubectl apply`, `helm rollback`), as long as the node still has the older image under the tag. With `Always` these two do not help: the image field has the same tag as before, so every new pod pulls the new image again. There is one exception: when a failed update of a Deployment has left its old pods running, `kubectl rollout undo` removes the new pods and keeps the old ones, until one of them is replaced.
 
-The controller sees that you went back, reports `RolledBack` and leaves the app on the old version **until the next new image** of that tag, which is then used as usual. The image that did not suit you is not rolled out again, unless the tag goes back to it after a newer image was rolled out. It can also come back in two rare cases, both only when the controller was restarted in between or runs with `--run-once`: when you changed the app more than once since its last look, and with `Always` when the tag named another image for a while. When an app with `Always` keeps its old pods that way, its other containers wait as well, because every new pod would get the image that you went back from. A later `kubectl apply`, `helm upgrade` or GitOps sync, however, puts the plain tag back. With `Always` new pods then pull that image again, and with `IfNotPresent` a node that has no older image under the tag does so too: write the old digest in your own manifest as well, until there is a newer image. To stay on the old version for longer, add `watchtower-k8s/enable: "false"`. Do that after going back: `kubectl rollout undo` also puts the annotations of the older revision back.
+The controller sees that you went back, reports `RolledBack` and leaves the app on the old version **until the next new image** of that tag, which is then used as usual. The image that did not suit you is not rolled out again, unless the tag goes back to it after a newer image was rolled out. It can also come back in two rare cases, both only when the controller was restarted in between or runs with `--run-once`: when you changed the app more than once or went back over several versions since its last look, and with `Always` when the tag named another image for a while. When an app with `Always` keeps its old pods that way, its other containers wait as well, because every new pod would get the image that you went back from. A later `kubectl apply`, `helm upgrade` or GitOps sync, however, puts the plain tag back. With `Always` new pods then pull that image again, and with `IfNotPresent` a node that has no older image under the tag does so too: write the old digest in your own manifest as well, until there is a newer image. To stay on the old version for longer, add `watchtower-k8s/enable: "false"`. Do that after going back: `kubectl rollout undo` also puts the annotations of the older revision back.
 
 ## Why was my app not updated
 
@@ -154,7 +160,7 @@ Problems are also Events of the app, with the reason `Skipped`, a code and what 
 | `Cooldown` | The new image is not old enough yet, the `UpdateAvailable` message has the time. Or it waits for another container of the app, because all go out together. | Wait, or set a shorter `watchtower-k8s/cooldown`. |
 | `RolloutLimit` | Another app is being updated. | Wait, or raise `--max-rollouts`. |
 | `Retry` | This image could not be pulled, or the cluster refused the update. | Look at the `UpdateFailed` message. It comes once for each image. The image is tried again every day; when that fails again, only the log says so, with `--log-level=debug`. |
-| `Repair` | The image field was put back, for example by `kubectl apply`, and the digest is written again. | Nothing, or see [kubectl apply, Helm and GitOps](#kubectl-apply-helm-and-gitops). |
+| `Repair` | The image field was put back, for example by `kubectl apply`, or a pod started an older image that its node still had under the tag. The digest is written behind the tag (again). | Nothing, or see [kubectl apply, Helm and GitOps](#kubectl-apply-helm-and-gitops). |
 | `RolledBack` | You put an earlier version back. | Nothing. The next new image is used again. When the status is `held`, the other containers of the app wait for it too. If the registry no longer has the old image and the pods cannot start, choose another tag. An older digest works too, but then you have pinned the app yourself and it is no longer followed (`DigestPinned`). |
 | `Recalled` | You went back over several updates at once, and the registry has not answered since. | Nothing. When it answers, the image that the tag points to then counts as the one that you went back from. |
 | `Reverted` | Another tool put the image field back again, less than a day after it had been repaired. | See [kubectl apply, Helm and GitOps](#kubectl-apply-helm-and-gitops). |
@@ -175,7 +181,7 @@ Problems are also Events of the app, with the reason `Skipped`, a code and what 
 | `InvalidConfig` | An annotation has a value that is not valid. The app is not followed until it is corrected; there is no fallback to a default. | Correct the annotation that the Event names. |
 | `StateInvalid` | The state annotation could not be read. It is built again. | Nothing. |
 | `StateVersion` | The state annotation was written by a newer version. It is left alone. | Update the controller. |
-| `StateLost` | The state annotation was removed after an update. The running image is taken as current, so it is not rolled twice. | Find out what removes the annotation. |
+| `StateLost` | The state annotation was removed after an update. The running image is taken as current, so it is not rolled twice. With `IfNotPresent` this counts as going back, so the next run says `RolledBack`. | Find out what removes the annotation. |
 | `PullSecretForbidden` | The controller may not read the pull secret of the pods. | See [Pull secrets](#pull-secrets). |
 | `Superseded` | The app was changed while its rollout was open, for example by `kubectl rollout undo`. Reported as `UpdateFailed`. | Nothing, if it was you. |
 | `CheckFailed:<class>` | The registry could not be asked. The state is kept and the check comes again in the next run. Reported after 3 runs in a row. The other containers of the app wait for at most a day. They wait as long as it lasts when this container has `imagePullPolicy: Always`, because every new pod needs its image too. | See the next table. The `lookup` line in the log has the cause. When only the controller cannot read this image and your nodes still can, name the other containers in `watchtower-k8s/containers` to update them without this one. Never do that when the image is gone from the registry: the new pods could not start. |
@@ -223,7 +229,8 @@ kubectl set env deployment/watchtower-k8s -n watchtower-k8s WATCHTOWER_COOLDOWN=
 | `--run-once` | `WATCHTOWER_RUN_ONCE` | `false` | Do one run, finish its updates and exit. |
 | `--all` | `WATCHTOWER_ALL` | `true` | Follow every app that is not annotated `enable: "false"`. With `--all=false` only apps with `enable: "true"` are followed. |
 | `--namespaces` | `WATCHTOWER_NAMESPACES` | empty | Look only in these namespaces. Empty means all. |
-| `--exclude-namespaces` | `WATCHTOWER_EXCLUDE_NAMESPACES` | `kube-system,kube-public,kube-node-lease` | Leave these namespaces out as well: a value of your own is added to these three. Not used when `--namespaces` is set. |
+| `--system-namespaces` | `WATCHTOWER_SYSTEM_NAMESPACES` | `false` | Follow the core apps in `kube-system`, `kube-public` and `kube-node-lease` too, see [Limits and questions](#limits-and-questions). Not used when `--namespaces` is set. |
+| `--exclude-namespaces` | `WATCHTOWER_EXCLUDE_NAMESPACES` | `kube-system,kube-public,kube-node-lease` | Leave these namespaces out as well: a value of your own is added to these three. With `--system-namespaces` only your own are left out. Not used when `--namespaces` is set. |
 | `--monitor-only` | `WATCHTOWER_MONITOR_ONLY` | `false` | Report new images, never update. |
 | `--dry-run` | `WATCHTOWER_DRY_RUN` | `false` | Change nothing in the cluster and send nothing: no annotation, rollout, Event or webhook. The log says what would be updated, and the `summary` line after it counts such an app as `current`. |
 | `--cooldown` | `WATCHTOWER_COOLDOWN` | `24h` | How long a new image waits before it is used, `0` to `720h`. |
@@ -240,7 +247,7 @@ kubectl set env deployment/watchtower-k8s -n watchtower-k8s WATCHTOWER_COOLDOWN=
 | `--realm-allow` | `WATCHTOWER_REALM_ALLOW` | empty | `registryhost=realmhost` pairs: the token service `realmhost` may get the credentials of `registryhost`. |
 | `--notify-url-file` | `WATCHTOWER_NOTIFY_URL_FILE` | empty | A file with the URL of the webhook. |
 | `--notify-format` | `WATCHTOWER_NOTIFY_FORMAT` | `json` | `json` or `text`. |
-| `--listen` | `WATCHTOWER_LISTEN` | `127.0.0.1:8080` | `:port` or an IP address with a port, for the health and metrics paths. Only the pod itself can reach the default. `:8080` opens the port to the cluster, see [Metrics](#metrics). Empty turns the listener off, and the probes of the manifest then check nothing. Set the variable and not the flag, because the probes read it too. |
+| `--listen` | `WATCHTOWER_LISTEN` | `127.0.0.1:8080` | Where the program answers its own probes and shows its metrics: `:port`, or an IP address with a port. The default exists only inside the pod, so no port is open. `:8080` would open it to the cluster, see [Metrics](#metrics). Empty turns it off, and the probes of the manifest then check nothing. Set the variable and not the flag, because the probes read it too. |
 | `--probe` | none | | For the probes of the manifest: ask the running controller in the same container, print its answer and exit. `live` asks `/livez`, `ready` asks `/readyz`. The only variable it reads is `WATCHTOWER_LISTEN`. |
 | `--log-level` | `WATCHTOWER_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
 | `--version` | none | | Print the version and exit. |
@@ -358,7 +365,7 @@ They are never sent to another registry than the one they are for, never over pl
 
 ### Docker Hub rate limits
 
-Docker Hub limits pulls. In December 2026 its documentation says 100 per 6 hours for each address without an account and 200 with a free account. The check of a tag is a HEAD request, which does not count. Reading the content of an image (a GET of its manifest) counts as a pull. The controller does that once per new digest, plus once for each older digest it finds in the pods at the first look, once per platform for an image that was loaded on a node by hand, and sometimes to verify an update. It stops these requests when half of the pulls are used, so that the other half is left for your nodes. The first run on a cluster with many Docker Hub images can therefore need more than one round.
+Docker Hub limits pulls. In December 2026 its documentation says 100 per 6 hours for each address without an account and 200 with a free account. The check of a tag is a HEAD request, which does not count. Reading the content of an image (a GET of its manifest) counts as a pull. The controller does that once per new digest, once for each older digest that it finds in the pods, once per platform for an image that was loaded on a node by hand, and sometimes to verify an update. It stops these requests when half of the pulls are used, so that the other half is left for your nodes. The first run on a cluster with many Docker Hub images can therefore need more than one round.
 
 ## What you see
 
@@ -382,7 +389,7 @@ The pull containers also make the Events `Pulling`, `Pulled` and sometimes `Fail
 One line per report, with `key=value` pairs, on standard output. The digests are shortened here:
 
 ```text
-time=2026-12-19T10:00:00Z level=info msg=started version=0.1.0 listen=127.0.0.1:8080 interval=1h run_once=false all=true exclude_namespaces=kube-system,kube-public,kube-node-lease monitor_only=false dry_run=false cooldown=24h pull_first=true max_rollouts=1 rollout_timeout=30m platforms=auto pull_secrets=false auth_file=false ca_file=false notify=false log_level=info
+time=2026-12-19T10:00:00Z level=info msg=started version=0.2.0 listen=127.0.0.1:8080 interval=1h run_once=false all=true exclude_namespaces=kube-system,kube-public,kube-node-lease monitor_only=false dry_run=false cooldown=24h pull_first=true max_rollouts=1 rollout_timeout=30m platforms=auto pull_secrets=false auth_file=false ca_file=false notify=false log_level=info
 time=2026-12-19T10:00:01Z level=info msg=UpdateAvailable kind=Deployment namespace=default name=web container=app image=ghcr.io/example/app:stable old=sha256:1111... new=sha256:2222... text="app: ghcr.io/example/app:stable sha256:1111... to sha256:2222..., eligible at 2026-12-20T10:00:01Z"
 time=2026-12-19T10:00:01Z level=warn msg=lookup image=registry.example.com/team/api:stable result=Unauthorized detail="HEAD registry.example.com: status 401"
 time=2026-12-19T10:00:01Z level=info msg=summary workloads=12 containers=15 current=13 pending=1 available=0 held=1 pulling=0 rolling=0 failed=0 unverified=0
@@ -391,7 +398,7 @@ time=2026-12-20T10:34:13Z level=info msg=Updated kind=Deployment namespace=defau
 time=2026-12-21T04:10:40Z level=warn msg=UpdateFailed kind=Deployment namespace=default name=blog text="the progress deadline was exceeded; to go back: kubectl set image -n default deployment/blog php=docker.io/example/blog:2@sha256:3333..."
 ```
 
-`debug` adds a line for every registry check that worked, for every pull that was asked for, and the codes that were reported before.
+`listen` in the first line is an address inside the pod, not an open port. `debug` adds a line for every registry check that worked, for every pull that was asked for, and the codes that were reported before.
 
 ### Webhook
 
@@ -428,7 +435,9 @@ A run with news sends one POST; a run without news sends nothing. A failed POST 
 
 ### Metrics
 
-`/metrics`, in the Prometheus text format. No metric has the name of an app, image or host in it. By default only the pod itself can reach it. This makes it available on your own computer, at `http://127.0.0.1:8080/metrics`:
+`/metrics`, in the Prometheus text format. No metric has the name of an app, image or host in it.
+
+**No port is open for it.** The program answers on `127.0.0.1:8080`, which exists only inside its own pod. The manifest names no port and has no Service, and its NetworkPolicy refuses every incoming connection. You need nothing of this section to use Watchtower-K8s. To look at the metrics on your own computer, at `http://127.0.0.1:8080/metrics`, for as long as this command runs:
 
 ```sh
 kubectl port-forward -n watchtower-k8s deployment/watchtower-k8s 8080
@@ -449,13 +458,13 @@ kubectl port-forward -n watchtower-k8s deployment/watchtower-k8s 8080
 | `watchtower_registry_lookups_total{result}` | counter | Registry checks: `ok`, `unauthorized`, `not_found`, `rate_limited`, `error`. |
 | `watchtower_notify_errors_total` | counter | Webhook messages that could not be sent. |
 
-**For Prometheus**, open the port to the cluster:
+**Only for Prometheus** you open the port yourself. First let the program answer on the network of the cluster:
 
 ```sh
 kubectl set env deployment/watchtower-k8s -n watchtower-k8s WATCHTOWER_LISTEN=:8080
 ```
 
-The NetworkPolicy of the manifest still lets no other pod reach the controller (on clusters whose network plugin enforces NetworkPolicies), so add a rule. For a Prometheus in the namespace `monitoring`:
+The NetworkPolicy of the manifest still lets no other pod reach it (on clusters whose network plugin enforces NetworkPolicies), so add a rule. For a Prometheus in the namespace `monitoring`:
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -478,7 +487,7 @@ spec:
           port: 8080
 ```
 
-The manifest has no Service and names no port, so a scrape configuration that looks for one finds nothing. Add this, and scrape `watchtower-k8s-metrics.watchtower-k8s.svc:8080`, or let a ServiceMonitor select the label and the port `metrics`:
+Then add a Service, and scrape `watchtower-k8s-metrics.watchtower-k8s.svc:8080`, or let a ServiceMonitor select the label and the port `metrics`:
 
 ```yaml
 apiVersion: v1
@@ -494,6 +503,13 @@ spec:
   ports:
     - name: metrics
       port: 8080
+```
+
+This closes it again:
+
+```sh
+kubectl set env deployment/watchtower-k8s -n watchtower-k8s WATCHTOWER_LISTEN-
+kubectl delete service,networkpolicy watchtower-k8s-metrics -n watchtower-k8s
 ```
 
 ### Health
@@ -578,7 +594,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: watchtower-k8s
-              image: ghcr.io/paulus1337/watchtower-k8s:0.1.0
+              image: ghcr.io/paulus1337/watchtower-k8s:0.2.0
               args:
                 - --run-once
                 - --cooldown=20h
@@ -641,7 +657,7 @@ There is no telemetry, no check for new versions and no download at run time. A 
 **Verify a release before you install it.** Each image is signed by the release workflow of this repository, without a long-lived key. You need cosign 3 and the GitHub CLI:
 
 ```sh
-VERSION=0.1.0
+VERSION=0.2.0
 curl -fsSLO "https://github.com/Paulus1337/Watchtower-K8s/releases/download/v$VERSION/install.yaml"
 IMAGE="$(sed -n 's/^ *image: //p' install.yaml)"
 
@@ -653,7 +669,7 @@ gh attestation verify "oci://$IMAGE" --repo Paulus1337/Watchtower-K8s \
   --signer-workflow Paulus1337/Watchtower-K8s/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
-The first command checks the signature and the version in it, the second the build provenance. With `--predicate-type https://cyclonedx.org/bom` the second one checks the list of components (SBOM). There is no `latest` tag. `X.Y.Z` is one release, and `X.Y` moves with its patch releases. The same images, with the same digests, are on Docker Hub as `docker.io/paulus1337/watchtower-k8s`; their signatures are only on ghcr.io.
+The first command checks the signature and the version in it, the second the build provenance. With `--predicate-type https://cyclonedx.org/bom` the second one checks the list of components (SBOM). The tag `X.Y.Z` is one release, `X.Y` moves with its patch releases, and `latest` is the newest release. The manifests of a release name its version and digest. The same images, with the same digests, are on Docker Hub as `docker.io/paulus1337/watchtower-k8s`; their signatures are only on ghcr.io.
 
 **Limits you should know:**
 
@@ -681,7 +697,7 @@ The controller writes the digest again once. When that holds for a day, it is fo
 
 **The remedy is one line** in the manifest, chart value or Git repository of that app: `imagePullPolicy: Always`. The price is that the node has to reach the registry whenever a pod of the app starts.
 
-**Annotations belong in Git as well**: Flux removes annotations that were added with `kubectl annotate`. On a chart, set them on the Deployment and not on its pods. The annotations of the controller itself are left alone by both tools in their normal mode. A sync that replaces whole objects (`Replace=true` in Argo CD) removes them, which restarts the pods and makes the controller look afresh.
+**Annotations belong in Git as well**: Flux removes annotations that were added with `kubectl annotate`. On a chart, set them on the Deployment and not on its pods. The annotations of the controller itself are left alone by both tools in their normal mode. A sync that replaces whole objects (`Replace=true` in Argo CD) removes them, which restarts the pods. After an update an app with `IfNotPresent` can then stay on the older image of its node until the next new one (`StateLost`, then `RolledBack`).
 
 When Git is your source of truth for versions, a tool that updates Git fits better than this one.
 
@@ -742,11 +758,21 @@ Compared with the maintained watchtower, [nicholas-fedor/watchtower v1.25.1](htt
 
 **What if the registry is down at that moment?** An app with `IfNotPresent` starts from the image that was pulled before. With `Always` the node asks the registry again at every start of a container, whoever starts it, and waits until it answers. So use `IfNotPresent` for an app that your nodes need to reach the internet, such as your own DNS server.
 
-**Several nodes and `IfNotPresent`.** Until its first update an app has only the tag in its image field. When Kubernetes then starts a pod on another node, that node may still have an older image under the tag and use it. From the first update on the digest stands behind the tag, and every node uses the same image.
+**`IfNotPresent` or `Always`?** Both are followed, with any tag. With `IfNotPresent` only the controller decides when a new image comes: from the first update on, every pod on every node uses exactly the image whose digest is behind the tag, also after a restart and while the registry is down. That lasts as long as the digest is there: `kubectl apply` or `helm upgrade` with the plain tag takes it out, see [kubectl apply, Helm and GitOps](#kubectl-apply-helm-and-gitops). With `Always` your image field never changes, which suits GitOps, but every pod that starts takes what the tag points to at that moment, also an image that is still in its cooldown. To switch an app, change the policy in your manifest or in the cluster, here for the container `web`:
+
+```sh
+kubectl patch deployment web -n default -p '{"spec":{"template":{"spec":{"containers":[{"name":"web","imagePullPolicy":"IfNotPresent"}]}}}}'
+```
+
+When you switch to `Always` in the cluster, take the `@sha256:...` out of the image field as well, or the controller goes on writing the digest there. Applying your manifest with the plain tag and `Always` does both.
+
+**Several nodes and `IfNotPresent`.** Until its first update an app has only the tag in its image field. A pod that starts on another node can then get an older image that this node still has under the tag. The controller sees that in its next run and writes the digest of the newest image behind the tag, which restarts the app once. It does so when the registry still knows the older image, and only with a newest image that it has known for as long as the cooldown. Otherwise the app waits for the next new image. The older image stays on the node under its own digest until the kubelet deletes it.
+
+**Can it update the core apps of the cluster?** Yes, when you set `WATCHTOWER_SYSTEM_NAMESPACES=true`. With `--namespaces`, as in the namespaced install, that setting is not used: name `kube-system` there instead, with the Role for it. Then the Deployments and DaemonSets in `kube-system`, `kube-public` and `kube-node-lease`, such as the network plugin or a storage driver, are followed like every other app, with any tag. It is off by default, because most distributions update these apps themselves, and because a new network plugin interrupts the network of a node for a moment. Set `watchtower-k8s/monitor-only: "true"` on the ones that you want to update yourself. The API server, etcd and the scheduler do not run as a Deployment or DaemonSet in most clusters, and are then not touched. A part of the control plane that does, such as a cloud controller manager, is followed as well.
 
 **My tag never moves.** Then nothing ever happens. Many projects never change a tag such as `1.27.3`; use `1.27`, `1` or `stable` if the publisher offers them.
 
-**How do I freeze an app?** With `watchtower-k8s/enable: "false"`. An image that you pin by digest yourself stays as well. But the digest that the controller wrote is no such pin: an app that has it in its image field, also after you copied it to your manifest, is followed as before.
+**How do I freeze an app?** With `watchtower-k8s/enable: "false"`. An image that you pin by digest yourself stays as well, unless it is the `previous` one of the state annotation: writing that one is [going back](#going-back-to-the-old-version), until the next new image. But the digest that the controller wrote is no such pin: an app that has it in its image field, also after you copied it to your manifest, is followed as before.
 
 **Do I need a readiness probe?** You should have one. Without it Kubernetes takes a container for ready as soon as it has started, so a broken image can replace all pods before anybody notices. The controller then still reports `UpdateFailed` when the pods do not stay up for a minute, but a `readinessProbe` makes Kubernetes stop at the first bad pod and keep the old ones.
 
@@ -756,7 +782,7 @@ Compared with the maintained watchtower, [nicholas-fedor/watchtower v1.25.1](htt
 
 **What about short names such as `nginx`?** They mean Docker Hub in most clusters, and are then followed. Some nodes (CRI-O with search registries) look in other registries first. The controller asks Docker Hub about a short name only when all pods show that their image came from there. Otherwise it reports `ShortName`, so that the name of an internal image is not sent to Docker Hub. On some nodes (k3s with its folder `agent/images`, Docker 29) an image that you loaded yourself looks as if it came from Docker Hub, so there its name is sent. It is not replaced, because Docker Hub does not know the image that runs: that is a `ShortName` as well. When it is a Docker Hub image, write `docker.io/library/nginx` instead.
 
-**What about images that I load on a node myself**, for example with `ctr image import`? The controller compares them with the image that the registry has under the same tag. The same image is current. Another one counts as older: it is reported and replaced after the cooldown, also when you built it yourself. Some nodes (k3s with its folder `agent/images`, Docker 29, CRI-O) give a loaded image a digest that no registry knows: it is replaced once by the one from the registry, also when it is the same. And an image that a node shows under another name, for example after `kind load`, cannot be compared: it counts as current until the tag moves. For an image of your own that has to stay, use `imagePullPolicy: Never` or `watchtower-k8s/enable: "false"`.
+**What about images that I load on a node myself**, for example with `ctr image import`? The controller compares them with the image that the registry has under the same tag. The same image is current. Another one counts as older: at the first look it is reported and replaced after the cooldown, also when you built it yourself. One that you load after the first look stays until the tag moves, unless the registry knows it as an older image. Some nodes (k3s with its folder `agent/images`, Docker 29, CRI-O) give a loaded image a digest that no registry knows: at the first look it is replaced once by the one from the registry, also when it is the same. And an image that a node shows under another name, for example after `kind load`, cannot be compared: it counts as current until the tag moves. For an image of your own that has to stay, use `imagePullPolicy: Never` or `watchtower-k8s/enable: "false"`.
 
 **Can I run several controllers?** Yes, when each has its own namespaces. Do not let two of them, or another update tool, follow the same app. Keep each Deployment at 1 replica.
 

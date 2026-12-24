@@ -100,7 +100,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: watchtower-k8s
-          image: ghcr.io/paulus1337/watchtower-k8s:0.1.0
+          image: ghcr.io/paulus1337/watchtower-k8s:0.2.0
           livenessProbe:
             exec:
               command: [/watchtower-k8s, --probe=live]

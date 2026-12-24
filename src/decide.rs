@@ -88,6 +88,13 @@ pub struct Past {
     pub image: String,
     pub applied: String,
     pub content: String,
+    pub pinned: bool,
+}
+
+impl Past {
+    fn same(&self, digest: &str, wanted: &[String]) -> bool {
+        self.applied == digest || !wanted.is_empty() && self.content == seal(&wanted.join(","))
+    }
 }
 
 pub type Last = HashMap<String, BTreeMap<String, Past>>;
@@ -152,8 +159,8 @@ fn seal(text: &str) -> String {
 }
 
 pub fn past(entry: &Entry, platforms: &[String]) -> Past {
-    let content = state::relevant(&entry.content, platforms).join(",");
-    Past { image: seal(&entry.image), applied: entry.applied.clone(), content: seal(&content) }
+    let content = seal(&state::relevant(&entry.content, platforms).join(","));
+    Past { image: seal(&entry.image), applied: entry.applied.clone(), content, pinned: !entry.pin.is_empty() }
 }
 
 pub fn remember(uid: &str, before: &BTreeMap<String, String>, state: &State, platforms: &[String], last: &mut Last) {
@@ -561,6 +568,39 @@ impl<'a> Run<'a> {
         let stuck = asked && self.pods().is_some_and(|pods| waits(pods, name));
         let exact = Reference { tag: written.to_string(), ..reference.clone() };
         stuck && matches!(self.digest(&exact), Some(Err(Class::NotFound | Class::Unauthorized)))
+    }
+
+    fn undone(&self, container: &Container, entry: Entry) -> Entry {
+        let wrote = |past: &Past| past.pinned && past.same(&entry.applied, &self.relevant(&entry.content));
+        let loose = container.policy != "Always" && entry.pin.is_empty();
+        if loose && self.last(&container.name, &entry.image).is_some_and(wrote) {
+            return Entry { pin: entry.applied.clone(), verdict: Verdict::Undone, ..entry };
+        }
+        entry
+    }
+
+    fn strayed(
+        &mut self,
+        container: &Container,
+        reference: &Reference,
+        written: &str,
+        entry: &Entry,
+    ) -> Option<String> {
+        let loose = container.policy != "Always" && written.is_empty() && entry.pin.is_empty();
+        let moving = self.busy && self.input.workload.observed >= self.input.workload.generation;
+        let calm = !self.monitor && !moving && entry.candidate.is_empty() && entry.verdict == Verdict::Good;
+        let usual = matches!(entry.status, Status::Current | Status::Pending) && entry.reason != ROLLED_BACK;
+        let waited = self.input.now >= entry.applied_at.saturating_add(self.cooldown);
+        let pods = (loose && calm && usual && waited).then(|| self.pods()).flatten()?;
+        let (inside, wanted) = (state::digests(&entry.content), self.relevant(&entry.content));
+        let seen = running(pods, &container.name, &reference.name(), &Ids::new());
+        let seen: BTreeSet<String> = seen.into_iter().flatten().collect();
+        let other = seen.into_iter().filter(|digest| *digest != entry.applied && !inside.contains(digest));
+        let found: Vec<_> = other.take(LOOKUPS).map(|digest| (self.content(reference, &digest), digest)).collect();
+        found.into_iter().find_map(|(content, digest)| {
+            let old = self.relevant(&content?.ok()?);
+            (!old.is_empty() && !old.iter().any(|part| wanted.contains(part))).then_some(digest)
+        })
     }
 
     fn digest(&mut self, reference: &Reference) -> Option<Result<String, Class>> {
@@ -1012,7 +1052,7 @@ impl<'a> Run<'a> {
         };
         if self.last(name, &entry.image).is_some_and(|past| past.applied == tag) {
             self.code("StateLost", name);
-            return Some(baseline);
+            return Some(self.undone(container, baseline));
         }
         let (candidate, candidate_content, since) = (tag.to_string(), new, input.now);
         Some(Entry { applied, content, candidate, candidate_content, since, first: since, ..entry })
@@ -1034,6 +1074,7 @@ impl<'a> Run<'a> {
         if entry.applied.is_empty() || entry.applied == written {
             entry.pin.clone_from(&written);
         }
+        entry = self.undone(container, entry);
         let times = [entry.since, entry.first, entry.failed_at, entry.healed_at, entry.repair_failed_at];
         let [since, first, failed_at, healed_at, repair_failed_at] = times.map(|time| time.min(now));
         let field = self.field(container, &written, &entry);
@@ -1118,8 +1159,7 @@ impl<'a> Run<'a> {
             self.code("AlreadyCurrent", name);
             return Some(Entry { pin: written, ..adopt(entry, now, Status::Current) });
         }
-        let same = |past: &Past| past.applied == entry.candidate || past.content == seal(&wanted.join(","));
-        let taken = self.last(name, &entry.image).map_or(recalled, same);
+        let taken = self.last(name, &entry.image).map_or(recalled, |past| past.same(&entry.candidate, &wanted));
         if usable && (refused && !fresh || !self.monitor && taken) {
             let held = restarts(container);
             if !held || !self.busy {
@@ -1147,10 +1187,13 @@ impl<'a> Run<'a> {
             self.report(report::UPDATE_AVAILABLE, text, Report { container, image, old, new, ..Report::default() });
         }
         let ripe = usable && now >= self.eligible(&entry).max(retry(&entry));
-        if reverted && !fight && !ripe || stranded && entry.candidate.is_empty() && field != Field::Undone {
+        let older = self.strayed(container, &reference, &written, &entry);
+        let gone = stranded && entry.candidate.is_empty() && field != Field::Undone;
+        if reverted && !fight && !ripe || gone || older.is_some() {
             if !self.runs(name, &reference, &written, &entry, true) {
                 self.repairs.insert(name.to_string());
-                return Some(Entry { status: Status::Pending, reason: REPAIR.to_string(), ..entry });
+                let previous = older.unwrap_or(entry.previous);
+                return Some(Entry { status: Status::Pending, reason: REPAIR.to_string(), previous, ..entry });
             }
             self.code("AlreadyCurrent", name);
             let whole = self.pods().is_some_and(|pods| images(pods, name).count() == pods.len());

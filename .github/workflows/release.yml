@@ -43,16 +43,17 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - &unreleased
-        name: Main is at this commit and the version is not released yet
+        name: Main is at this commit and the version is newer than every release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           [ "$GITHUB_REF" = refs/heads/main ]
           [ "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA" ]
-          tags="$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$VERSION" \
-            --jq "[.[] | select(.ref == \"refs/tags/v$VERSION\")] | length")"
-          [ "$tags" = 0 ]
+          tags="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v" --jq '.[].ref')"
+          last="$(sed -n 's#^refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' <<< "$tags" | sort -V | tail -n 1)"
+          [ "$last" != "$VERSION" ]
+          [ "$(printf '%s\n' "$last" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ]
 
   build:
     name: Build (${{ matrix.arch }})
@@ -186,14 +187,15 @@ jobs:
           sbom-path: sbom.cdx.json
           push-to-registry: true
           create-storage-record: false
-      - name: Move the tag of the minor version to the signed manifest
+      - name: Move the tag of the minor version and the tag latest to the signed manifest
         env:
           DIGEST: ${{ steps.manifest.outputs.digest }}
         run: |
-          minor="$IMAGE:${VERSION%.*}"
-          docker buildx imagetools create --tag "$minor" "$IMAGE@$DIGEST"
-          moved="$(docker buildx imagetools inspect "$minor" --format '{{json .Manifest}}' | jq -er .digest)"
-          [ "$moved" = "$DIGEST" ]
+          for tag in "${VERSION%.*}" latest; do
+            docker buildx imagetools create --tag "$IMAGE:$tag" "$IMAGE@$DIGEST"
+            moved="$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -er .digest)"
+            [ "$moved" = "$DIGEST" ]
+          done
 
   release:
     name: GitHub release
@@ -209,6 +211,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *unreleased
       - name: The image can be pulled without a login
         run: docker buildx imagetools inspect "$IMAGE:$VERSION@$DIGEST" > /dev/null
       - name: Pin the image in the manifests and publish them
@@ -221,7 +224,7 @@ jobs:
             grep -q "image: $IMAGE:$VERSION@$DIGEST\$" "$file"
           done
           manifest="https://github.com/$GH_REPO/releases/download/v$VERSION/install.yaml"
-          printf '%s\n\n' "Install or update: \`kubectl apply -f $manifest\`" \
+          printf '%s\n\n' "$(git log -1 --format=%b)" "Install or update: \`kubectl apply -f $manifest\`" \
             "Image for linux/amd64 and linux/arm64: \`$IMAGE:$VERSION@$DIGEST\`" > notes.md
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" \
             --notes-file notes.md --generate-notes \
@@ -251,8 +254,8 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Copy the signed image to Docker Hub
         run: |
-          docker buildx imagetools create --tag "$HUB:$VERSION" --tag "$HUB:${VERSION%.*}" "$IMAGE@$DIGEST"
-          for tag in "$VERSION" "${VERSION%.*}"; do
+          for tag in "$VERSION" "${VERSION%.*}" latest; do
+            docker buildx imagetools create --tag "$HUB:$tag" "$IMAGE@$DIGEST"
             copied="$(docker buildx imagetools inspect "$HUB:$tag" --format '{{json .Manifest}}' | jq -er .digest)"
             [ "$copied" = "$DIGEST" ]
           done
