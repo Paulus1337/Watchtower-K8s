@@ -220,7 +220,11 @@ jobs:
             sed -i "s#image: $IMAGE:$VERSION\$#&@$DIGEST#" "$file"
             grep -q "image: $IMAGE:$VERSION@$DIGEST\$" "$file"
           done
-          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --generate-notes \
+          manifest="https://github.com/$GH_REPO/releases/download/v$VERSION/install.yaml"
+          printf '%s\n\n' "Install or update: \`kubectl apply -f $manifest\`" \
+            "Image for linux/amd64 and linux/arm64: \`$IMAGE:$VERSION@$DIGEST\`" > notes.md
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" \
+            --notes-file notes.md --generate-notes \
             deploy/install.yaml deploy/install-namespaced.yaml deploy/rbac-pull-secrets.yaml
 
   docker-hub:

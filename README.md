@@ -653,7 +653,7 @@ gh attestation verify "oci://$IMAGE" --repo Paulus1337/Watchtower-K8s \
   --signer-workflow Paulus1337/Watchtower-K8s/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
-The first command checks the signature and the version in it, the second the build provenance. With `--predicate-type https://cyclonedx.org/bom` the second one checks the list of components (SBOM). There is no `latest` tag. `X.Y.Z` is one release, and `X.Y` moves with its patch releases.
+The first command checks the signature and the version in it, the second the build provenance. With `--predicate-type https://cyclonedx.org/bom` the second one checks the list of components (SBOM). There is no `latest` tag. `X.Y.Z` is one release, and `X.Y` moves with its patch releases. The same images, with the same digests, are on Docker Hub as `docker.io/paulus1337/watchtower-k8s`.
 
 **Limits you should know:**
 
@@ -710,7 +710,7 @@ Compared with the maintained watchtower, [nicholas-fedor/watchtower v1.25.1](htt
 | Puts the old container back when the new one cannot start | Kubernetes keeps old pods until new ones are ready, as far as the update strategy allows. Reported as `UpdateFailed`, with the command that goes back. |
 | `--stop-timeout`, stop signal label | Not needed: `terminationGracePeriodSeconds` and `preStop` in the pod |
 | `--no-restart` | `--monitor-only`, or `--dry-run` for the log only |
-| `--cleanup`, `--remove-volumes`, disk space checks | Not needed: the kubelet removes old images and guards the disk |
+| `--cleanup`, `--remove-volumes`, disk space checks | Not needed: the kubelet deletes unused images and guards the disk, see [Limits and questions](#limits-and-questions) |
 | Dependencies between containers | Containers of one pod roll together; there is no order between apps, but only one is updated at a time |
 | Lifecycle hooks | Left out: they would need the right to run commands in your pods. Use init containers and the hooks of the pod. |
 | `copy-file` label | Not needed: use a ConfigMap, Secret or volume |
@@ -763,6 +763,16 @@ Compared with the maintained watchtower, [nicholas-fedor/watchtower v1.25.1](htt
 **My cluster reaches the internet only through a proxy.** Proxies are not supported, and proxy variables are not read. If you have a pull-through registry that answers without a login, point `--registry-endpoints` to it.
 
 **My nodes use a mirror.** The controller cannot see that. If the mirror is behind, a rollout can deliver the old image and end as `UpdateUnverified`. Point `--registry-endpoints` to the same mirror.
+
+**Do old images fill up my nodes?** No. The kubelet of each node deletes images that no container uses, the longest unused first, when the disk is 85% full, until it is at 80%. The controller leaves this to the kubelet: it would need root on every node for it, and Kubernetes [advises against other tools](https://kubernetes.io/docs/concepts/architecture/garbage-collection/#containers-images). To keep less, let the kubelet also delete every image that was not used for a week. That is a setting of the node, in the [configuration of the kubelet](https://kubernetes.io/docs/tasks/administer-cluster/kubelet-config-file/), from Kubernetes 1.30 on:
+
+```yaml
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+imageMaximumGCAge: 168h
+```
+
+The version before an update then stays on the node for about a week. [Going back](#going-back-to-the-old-version) with the command of the message works after that as well, as long as the registry still has the old image.
 
 **Windows nodes.** Apps there are updated without the pull before, because Windows pods refuse the security settings of the pull container.
 
