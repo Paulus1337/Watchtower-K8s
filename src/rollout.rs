@@ -7,6 +7,11 @@ const COMMAND: &str = "/watchtower-k8s-only-pulls-this-image";
 const USER: u32 = 65532;
 const EACH: u64 = 120;
 const LONGEST: u64 = 6 * 3600;
+pub const PAUSED: &str = "Paused";
+pub const ON_DELETE: &str = "OnDelete";
+pub const PARTITIONED: &str = "Partitioned";
+pub const SCALED_TO_ZERO: &str = "ScaledToZero";
+pub const TERMINATING: &str = "Terminating";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roll {
@@ -29,11 +34,11 @@ pub fn wanted(workload: &Workload) -> i64 {
 
 pub fn skip(workload: &Workload) -> Option<&'static str> {
     [
-        (workload.paused, "Paused"),
-        (workload.on_delete, "OnDelete"),
-        (workload.partition > 0, "Partitioned"),
-        (wanted(workload) <= 0, "ScaledToZero"),
-        (workload.terminating, "Terminating"),
+        (workload.paused, PAUSED),
+        (workload.on_delete, ON_DELETE),
+        (workload.partition > 0, PARTITIONED),
+        (wanted(workload) <= 0, SCALED_TO_ZERO),
+        (workload.terminating, TERMINATING),
     ]
     .into_iter()
     .find_map(|(applies, code)| applies.then_some(code))
@@ -105,11 +110,12 @@ pub fn pull(pull: &Pull) -> String {
         "runAsUser": USER,
         "seccompProfile": {"type": "RuntimeDefault"},
     });
+    let digest = pull.image.rsplit(':').next().unwrap_or_default();
     let container = json!({
         "name": pull.name,
         "image": pull.image,
         "imagePullPolicy": "IfNotPresent",
-        "command": [COMMAND],
+        "command": [format!("{COMMAND}/{digest}")],
         "securityContext": security,
     });
     json!({"spec": {"ephemeralContainers": [container]}}).to_string()

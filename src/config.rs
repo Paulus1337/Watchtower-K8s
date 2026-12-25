@@ -1,4 +1,4 @@
-use crate::clock;
+use crate::{clock, reference};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
@@ -39,10 +39,10 @@ impl Default for Config {
             run_once: false,
             all: true,
             namespaces: Vec::new(),
-            exclude_namespaces: ["kube-system", "kube-public", "kube-node-lease"].map(String::from).to_vec(),
+            exclude_namespaces: SYSTEM.map(String::from).to_vec(),
             monitor_only: false,
             dry_run: false,
-            cooldown: 86400,
+            cooldown: clock::DAY,
             pull_first: true,
             max_rollouts: 1,
             rollout_timeout: 1800,
@@ -67,8 +67,8 @@ impl Default for Config {
 
 type Set = fn(&mut Config, &str) -> Result<(), String>;
 
+pub(crate) const SYSTEM: [&str; 3] = ["kube-system", "kube-public", "kube-node-lease"];
 const YEAR: u64 = 31_536_000;
-const MONTH: u64 = 2_592_000;
 const SWITCH: &str = "true or false";
 const SPAN: &str = "a duration from 1m to 8760h (units s, m, h, d and w, such as 90s, 1h30m or 7d)";
 const PAUSE: &str = "a duration from 0 to 720h (units s, m, h, d and w, such as 0, 30m or 1d)";
@@ -84,6 +84,7 @@ const LISTEN: &str = "empty, :port or an IP address with a port (such as :8080 o
 const PROBE: &str = "live or ready";
 const LEVEL: &str = "debug, info, warn or error";
 const HIDDEN: &str = "a value (not shown)";
+pub(crate) const LEVELS: [&str; 4] = ["debug", "info", "warn", "error"];
 
 const FLAGS: [(&str, bool, &str, Set); 26] = [
     ("interval", false, SPAN, |config, text| span(text, 60, YEAR).map(|value| config.interval = value)),
@@ -103,7 +104,7 @@ const FLAGS: [(&str, bool, &str, Set); 26] = [
     }),
     ("monitor-only", true, SWITCH, |config, text| switch(text).map(|value| config.monitor_only = value)),
     ("dry-run", true, SWITCH, |config, text| switch(text).map(|value| config.dry_run = value)),
-    ("cooldown", false, PAUSE, |config, text| span(text, 0, MONTH).map(|value| config.cooldown = value)),
+    ("cooldown", false, PAUSE, |config, text| span(text, 0, clock::MONTH).map(|value| config.cooldown = value)),
     ("pull-first", true, SWITCH, |config, text| switch(text).map(|value| config.pull_first = value)),
     ("max-rollouts", false, COUNT, |config, text| count(text).map(|value| config.max_rollouts = value)),
     ("rollout-timeout", false, SPAN, |config, text| span(text, 60, YEAR).map(|value| config.rollout_timeout = value)),
@@ -127,9 +128,7 @@ const FLAGS: [(&str, bool, &str, Set); 26] = [
     }),
     ("listen", false, LISTEN, |config, text| listen(text).map(|value| config.listen = value)),
     ("probe", false, PROBE, |config, text| choice(text, &["live", "ready"]).map(|value| config.probe = value)),
-    ("log-level", false, LEVEL, |config, text| {
-        choice(text, &["debug", "info", "warn", "error"]).map(|value| config.log_level = value)
-    }),
+    ("log-level", false, LEVEL, |config, text| choice(text, &LEVELS).map(|value| config.log_level = value)),
     ("version", true, SWITCH, |config, text| switch(text).map(|value| config.version = value)),
 ];
 
@@ -259,15 +258,32 @@ fn namespace(entry: &str) -> Option<String> {
     label(entry).then(|| entry.to_string())
 }
 
+pub(crate) fn usual(os: &str, architecture: &str) -> (String, String) {
+    let architecture = architecture.to_ascii_lowercase();
+    let usual = match architecture.as_str() {
+        "x86_64" | "x86-64" => "amd64",
+        "aarch64" => "arm64",
+        "i386" => "386",
+        "armhf" | "armel" => "arm",
+        other => other,
+    };
+    (os.to_ascii_lowercase(), usual.to_string())
+}
+
 fn platform(entry: &str) -> Option<String> {
     let word =
         |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
-    entry.split_once('/').filter(|(os, arch)| word(os) && word(arch)).map(|_| entry.to_string())
+    let (os, architecture) = entry.split_once('/').map(|(os, architecture)| usual(os, architecture))?;
+    (word(&os) && word(&architecture)).then(|| format!("{os}/{architecture}"))
 }
 
 fn pair(entry: &str, target: fn(&str) -> Option<String>) -> Option<(String, String)> {
     let (source, rest) = entry.split_once('=')?;
-    Some((host(source)?, target(rest)?))
+    Some((registry(source)?, target(rest)?))
+}
+
+fn registry(entry: &str) -> Option<String> {
+    host(entry).map(|host| if host == "index.docker.io" { "docker.io".to_string() } else { host })
 }
 
 fn url(text: &str) -> Option<String> {
@@ -281,17 +297,14 @@ fn url(text: &str) -> Option<String> {
 
 fn host(text: &str) -> Option<String> {
     let text = text.to_ascii_lowercase();
-    let (name, port) = match text.rsplit_once(':') {
-        Some((name, port)) if !port.ends_with(']') => (name, port),
-        _ => (text.as_str(), "0"),
-    };
-    (named(name) && number(port)).then_some(text)
+    let (name, port) = reference::split(&text);
+    (named(name) && number(port.unwrap_or("0"))).then(|| text.clone())
 }
 
 fn named(name: &str) -> bool {
     match name.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
         Some(address) => address.parse::<Ipv6Addr>().is_ok(),
-        None => name.split('.').all(label),
+        None => name.replace('_', "-").split('.').all(label),
     }
 }
 

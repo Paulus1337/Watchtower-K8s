@@ -2,7 +2,7 @@ use crate::{clock, config, json, reference};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const CONTAINERS: usize = 64;
+pub(crate) const CONTAINERS: usize = 64;
 const CONFIG: &str = "config";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -74,6 +74,12 @@ pub struct Rollout {
     pub revision: i64,
 }
 
+impl Rollout {
+    pub fn pulling(&self) -> bool {
+        self.mark.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub image: String,
@@ -125,13 +131,12 @@ fn digest(value: &Value) -> Option<String> {
     string(value).filter(|digest| reference::is_digest(digest))
 }
 
+pub(crate) fn valid(entry: &str) -> bool {
+    entry.split_once('=').is_some_and(|(platform, digest)| !platform.is_empty() && reference::is_digest(digest))
+}
+
 fn content(value: &Value) -> Option<Vec<String>> {
-    let valid = |(platform, digest): (&str, &str)| !platform.is_empty() && reference::is_digest(digest);
-    value
-        .as_array()?
-        .iter()
-        .map(|entry| string(entry).filter(|entry| entry.split_once('=').is_some_and(valid)))
-        .collect()
+    value.as_array()?.iter().map(|entry| string(entry).filter(|entry| valid(entry))).collect()
 }
 
 fn status(value: &Value) -> Option<Status> {
@@ -255,12 +260,17 @@ fn select(content: &[String], wanted: impl Fn(&str) -> bool) -> Vec<String> {
     chosen.into_iter().map(str::to_string).collect()
 }
 
-fn pair(platform: &str) -> impl Iterator<Item = &str> {
-    platform.split('/').take(2)
-}
-
 pub fn relevant(content: &[String], platforms: &[String]) -> Vec<String> {
-    select(content, |platform| platform == "*" || platforms.iter().any(|wanted| pair(wanted).eq(pair(platform))))
+    let has = |platform: &str, wanted: &str| platform.split('/').take(2).eq(wanted.split('/').take(2));
+    let offered = |wanted: &str| {
+        content.iter().any(|entry| entry.split_once('=').is_some_and(|(platform, _)| has(platform, wanted)))
+    };
+    let runs = |platform: &str, wanted: &String| {
+        let other = [("linux/amd64", "linux/386"), ("linux/arm64", "linux/arm")];
+        has(platform, wanted)
+            || !offered(wanted) && other.iter().any(|(own, other)| has(wanted, own) && has(platform, other))
+    };
+    select(content, |platform| platform == "*" || platforms.iter().any(|wanted| runs(platform, wanted)))
 }
 
 pub fn digests(content: &[String]) -> Vec<String> {

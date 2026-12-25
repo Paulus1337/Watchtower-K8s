@@ -26,7 +26,7 @@ body:
     id: cluster
     attributes:
       label: Kubernetes version, distribution and container runtime
-      placeholder: "1.37, MicroK8s, containerd 2.1"
+      placeholder: "1.38, MicroK8s, containerd 2.2"
     validations:
       required: true
   - type: textarea
@@ -39,7 +39,7 @@ body:
     id: logs
     attributes:
       label: Logs and Events
-      description: The log lines of Watchtower-K8s for that workload and the output of kubectl describe for it. Remove anything private.
+      description: The log lines of Watchtower-K8s for that workload, and its Events (kubectl get events -n NAMESPACE, or the Events block at the end of kubectl describe). Do not paste everything that kubectl describe prints, it shows environment variables. Remove anything private.
       render: text
   - type: checkboxes
     id: privacy

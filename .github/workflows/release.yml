@@ -224,7 +224,10 @@ jobs:
             grep -q "image: $IMAGE:$VERSION@$DIGEST\$" "$file"
           done
           manifest="https://github.com/$GH_REPO/releases/download/v$VERSION/install.yaml"
-          printf '%s\n\n' "$(git log -1 --format=%b)" "Install or update: \`kubectl apply -f $manifest\`" \
+          change="kubectl set image -n watchtower-k8s deployment/watchtower-k8s watchtower-k8s=$IMAGE:$VERSION@$DIGEST"
+          printf '%s\n\n' "$(git log -1 --format=%b)" \
+            "Install, or update the cluster-wide install: \`kubectl apply -f $manifest\`" \
+            "Update the namespaced install, which \`install.yaml\` would make cluster-wide: \`$change\`" \
             "Image for linux/amd64 and linux/arm64: \`$IMAGE:$VERSION@$DIGEST\`" > notes.md
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" \
             --notes-file notes.md --generate-notes \

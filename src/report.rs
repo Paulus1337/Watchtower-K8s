@@ -1,5 +1,5 @@
 use crate::clock;
-use crate::kube::{Event, Kind};
+use crate::kube::{Event, Kind, NOTE as NOTE_LIMIT, cut};
 use crate::registry::Counts;
 use crate::state::Status;
 use serde_json::{Value, json};
@@ -13,10 +13,12 @@ pub const UPDATE_FAILED: &str = "UpdateFailed";
 pub const SKIPPED: &str = "Skipped";
 pub const NOTE: &str = "Note";
 
-const NOTE_LIMIT: usize = 1024;
-const FIELD_LIMIT: usize = 512;
-const WEBHOOK_LIMIT: usize = 16 * 1024;
-pub const SHARE: usize = 20;
+pub(crate) const FIELD_LIMIT: usize = 512;
+const WEBHOOK_LIMIT: usize = 16_000;
+const TEXT_LIMIT: usize = 4000;
+const CONTENT_LIMIT: usize = 2000;
+const MORE: usize = 32;
+pub(crate) const SHARE: usize = 20;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
@@ -110,10 +112,6 @@ impl Report {
     }
 }
 
-pub(crate) fn cut(text: &str, limit: usize) -> String {
-    text.get(..text.floor_char_boundary(limit)).unwrap_or_default().to_string()
-}
-
 fn plain(symbol: char) -> bool {
     symbol.is_ascii_graphic() && !matches!(symbol, '"' | '=' | '\\')
 }
@@ -143,27 +141,35 @@ pub fn log(level: &str, message: &str, pairs: &[(&str, &str)], time: u64) -> Str
     head.iter().chain(pairs).map(pair).collect::<Vec<_>>().join(" ")
 }
 
+fn fitting(lines: &[String], total: usize, limit: usize) -> (usize, String) {
+    let mut size = MORE;
+    let fits = |line: &&String| {
+        size += line.len() + 1;
+        size <= limit
+    };
+    let mut shown: Vec<String> = lines.iter().take_while(fits).cloned().collect();
+    let (count, more) = (shown.len(), total.saturating_sub(shown.len()));
+    shown.extend((more > 0).then(|| format!("and {more} more")));
+    (count, shown.join("\n"))
+}
+
 pub fn webhook(reports: &[Report], total: usize, text: bool) -> (&'static str, Vec<u8>) {
     let mut wanted: Vec<&Report> = reports.iter().filter(|report| report.reason != NOTE).collect();
     wanted.sort_by_key(|report| !report.failure());
-    let (mut size, mut shares, mut order) = (0, HashMap::<&str, usize>::new(), Vec::new());
+    let (mut shares, mut order) = (HashMap::<&str, usize>::new(), Vec::new());
     for report in wanted {
         let count = shares.entry(&report.namespace).or_default();
         *count += 1;
-        order.extend((*count <= SHARE).then_some((!report.failure(), *count, report)));
+        order.extend((*count <= SHARE).then_some(((*count > 1, !report.failure(), *count), report)));
     }
-    order.sort_by_key(|(success, count, _)| (*success, *count));
-    let fits = |report: &Report| {
-        size += report.summary().len() + 1;
-        size <= WEBHOOK_LIMIT
-    };
-    let reports: Vec<Report> = order.into_iter().map(|(.., report)| report.bounded()).take_while(fits).collect();
-    let more = total.saturating_sub(reports.len());
-    let more = (more > 0).then(|| format!("and {more} more"));
-    let lines = reports.iter().map(Report::summary).chain(more).collect::<Vec<_>>().join("\n");
+    order.sort_by_key(|(place, _)| *place);
+    let reports: Vec<Report> = order.into_iter().map(|(_, report)| report.bounded()).collect();
+    let lines: Vec<String> = reports.iter().map(Report::summary).collect();
     if text {
-        return ("text/plain; charset=utf-8", lines.into_bytes());
+        return ("text/plain; charset=utf-8", fitting(&lines, total, TEXT_LIMIT).1.into_bytes());
     }
+    let (count, long) = fitting(&lines, total, WEBHOOK_LIMIT);
+    let (_, short) = fitting(&lines, total, CONTENT_LIMIT);
     let event = |report: &Report| {
         json!({
             "reason": report.reason,
@@ -179,13 +185,13 @@ pub fn webhook(reports: &[Report], total: usize, text: bool) -> (&'static str, V
             "time": clock::format(report.time),
         })
     };
-    let events: Vec<Value> = reports.iter().map(event).collect();
+    let events: Vec<Value> = reports.iter().take(count).map(event).collect();
     let document = json!({
         "version": 1,
         "title": crate::NAME,
-        "text": lines,
-        "message": lines,
-        "content": lines,
+        "text": long,
+        "message": long,
+        "content": short,
         "events": events,
     });
     ("application/json", document.to_string().into_bytes())

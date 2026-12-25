@@ -70,6 +70,7 @@ jobs:
         run: docker build --tag watchtower-k8s:ci .
       - name: Run the binary as the Deployment does
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          version="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml)"
+          [ -n "$version" ] || { echo "the version in Cargo.toml is not N.N.N"; exit 1; }
           docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges --network=none \
-            watchtower-k8s:ci --version | grep -F "$version"
+            watchtower-k8s:ci --version | grep -Fx "watchtower-k8s $version"

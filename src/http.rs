@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use rustls::RootCertStore;
 use ureq::config::{AutoHeaderValue, Config};
 use ureq::http::uri::Authority;
@@ -73,8 +75,39 @@ impl Debug for Options {
     }
 }
 
-pub fn place(authority: &str) -> &str {
+pub(crate) fn agent() -> String {
+    format!("{NAME}/{VERSION}")
+}
+
+pub(crate) fn encode(text: &str) -> String {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte);
+    text.bytes().map(|byte| if plain(byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") }).collect()
+}
+
+pub(crate) fn place(authority: &str) -> &str {
     authority.rsplit_once('@').map_or(authority, |(_, place)| place)
+}
+
+fn decoded(text: &str) -> Vec<u8> {
+    let mut parts = text.split('%');
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let hex = part.get(..2).filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let byte = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        bytes.push(byte.unwrap_or(b'%'));
+        bytes.extend(part.bytes().skip(if byte.is_some() { 2 } else { 0 }));
+    }
+    bytes
+}
+
+fn login(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at_checked(end).unwrap_or((rest, ""));
+    let (login, place) = authority.rsplit_once('@')?;
+    let (name, password) = login.split_once(':').unwrap_or((login, ""));
+    let login = STANDARD.encode([decoded(name), decoded(password)].join(&b':'));
+    Some((format!("{scheme}://{place}{path}"), format!("Basic {login}")))
 }
 
 fn listed(list: &[String], authority: &str) -> bool {
@@ -103,6 +136,15 @@ pub fn rooted(options: &Options, uri: &Uri) -> Option<Uri> {
     format!("{}://{}.{port}/", uri.scheme_str()?, authority.host()).parse().ok().filter(|_| public)
 }
 
+pub fn mixed(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    let place = |address: &SocketAddr| {
+        addresses.iter().filter(|other| other.is_ipv6() == address.is_ipv6()).position(|other| other == address)
+    };
+    let mut mixed = addresses.to_vec();
+    mixed.sort_by_key(place);
+    mixed
+}
+
 #[derive(Debug)]
 struct Guard {
     options: Options,
@@ -115,7 +157,9 @@ impl Resolver for Guard {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let ask = |uri: &Uri| self.inner.resolve(uri, config, timeout).ok();
         let names = [rooted(&self.options, uri), Some(uri.clone())];
-        let found = names.iter().flatten().find_map(ask).ok_or(Error::HostNotFound)?;
+        let mut found = names.iter().flatten().find_map(ask).ok_or(Error::HostNotFound)?;
+        let order = mixed(&found);
+        found.copy_from_slice(&order);
         let addresses: Vec<IpAddr> = found.iter().map(SocketAddr::ip).collect();
         if permitted(&self.options, uri.authority().map_or("", Authority::as_str), &addresses) {
             Ok(found)
@@ -140,7 +184,8 @@ fn failure(error: Error) -> Failure {
 
 fn handshake(error: &rustls::Error) -> String {
     let text = format!("{error:?}");
-    let words = text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty());
+    let words = text.split(|c: char| !c.is_ascii_alphanumeric());
+    let words = words.filter(|word| !["", "Other", "OtherError"].contains(word));
     format!("tls: {}", words.take(2).collect::<Vec<&str>>().join(" "))
 }
 
@@ -178,7 +223,7 @@ impl Client {
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(Duration::from_secs(10)))
             .max_response_header_size(64 * 1024)
-            .user_agent(format!("{NAME}/{VERSION}"))
+            .user_agent(agent())
             .accept(AutoHeaderValue::None)
             .tls_config(tls)
             .build();
@@ -193,8 +238,10 @@ impl Client {
     }
 
     fn exchange(&self, request: &Request, body: impl AsSendBody) -> Result<Response, Failure> {
-        let builder = ureq::http::Request::builder().method(request.method).uri(request.url.as_str());
+        let (url, login) = login(&request.url).unzip();
+        let builder = ureq::http::Request::builder().method(request.method).uri(url.as_ref().unwrap_or(&request.url));
         let builder = request.headers.iter().fold(builder, |builder, (name, value)| builder.header(name, value));
+        let builder = login.iter().fold(builder, |builder, login| builder.header("Authorization", login));
         let web = |prepared: &ureq::http::Request<_>| matches!(prepared.uri().scheme_str(), Some("http" | "https"));
         let prepared = builder.body(body).ok().filter(web).ok_or_else(|| Failure::Network("protocol".to_owned()))?;
         let timeout = Duration::from_secs(if request.timeout == 0 { 30 } else { request.timeout.min(3600) });
@@ -202,9 +249,10 @@ impl Client {
         let mut answer = self.agent.run(prepared).map_err(failure)?;
         let text = |value: &HeaderValue| String::from_utf8_lossy(value.as_bytes()).into_owned();
         let headers = answer.headers().iter().map(|(name, value)| (name.as_str().to_owned(), text(value))).collect();
-        let limit = if request.limit == 0 { 1 << 20 } else { request.limit };
-        let body = answer.body_mut().with_config().limit(limit as u64).read_to_vec().map_err(failure)?;
-        Ok(Response { status: answer.status().as_u16(), headers, body })
+        let (status, limit) = (answer.status().as_u16(), if request.limit == 0 { 1 << 20 } else { request.limit });
+        let body = answer.body_mut().with_config().limit(limit as u64).read_to_vec().map_err(failure);
+        let body = if request.method == "POST" { body.unwrap_or_default() } else { body? };
+        Ok(Response { status, headers, body })
     }
 }
 

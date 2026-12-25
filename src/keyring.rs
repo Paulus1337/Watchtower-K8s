@@ -1,11 +1,12 @@
 use crate::json;
-use crate::reference::Reference;
+use crate::reference::{self, Reference};
 use base64::Engine;
 use base64::alphabet::STANDARD;
 use base64::engine::general_purpose::{GeneralPurpose, PAD_INDIFFERENT};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
+use std::sync::Arc;
 
 const LONGEST: usize = 8 << 10;
 const BASE64: GeneralPurpose = GeneralPurpose::new(&STANDARD, PAD_INDIFFERENT.with_decode_allow_trailing_bits(true));
@@ -18,7 +19,7 @@ pub struct Credential {
 
 #[derive(Clone, Default)]
 pub struct Keyring {
-    sources: Vec<Vec<(String, Credential)>>,
+    sources: Vec<Arc<Vec<(String, Credential)>>>,
 }
 
 impl Keyring {
@@ -29,7 +30,7 @@ impl Keyring {
         let auths = if legacy { top } else { object(top.get("auths"), &none).ok_or("auths is not a JSON object")? };
         let mut entries: Vec<(String, Credential)> = auths.iter().filter_map(entry).collect();
         entries.sort_by(|left, right| right.0.cmp(&left.0));
-        Ok(Keyring { sources: vec![entries] })
+        Ok(Keyring { sources: vec![Arc::new(entries)] })
     }
 
     pub fn extend(&mut self, other: Keyring) {
@@ -85,9 +86,9 @@ fn key(location: &str) -> Option<String> {
 }
 
 fn split(host: &str) -> (&str, &str) {
-    match host.rsplit_once(':') {
-        Some((name, port)) if !port.contains(']') => (name.trim_matches(['[', ']']), port),
-        _ => (host, ""),
+    match reference::split(host) {
+        (name, Some(port)) => (name.trim_matches(['[', ']']), port),
+        (name, None) => (name, ""),
     }
 }
 

@@ -2,7 +2,7 @@ use crate::report::Metrics;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,10 @@ impl Health {
     pub fn new(started: u64, interval: u64) -> Health {
         Health { started, window: 2 * interval + 900, ..Health::default() }
     }
+}
+
+pub(crate) fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn reason(status: u16) -> &'static str {
@@ -62,7 +66,7 @@ pub fn respond(head: &str, health: &Health, metrics: &Mutex<Metrics>, now: u64) 
     match target.split('?').next().unwrap_or_default() {
         "/healthz" | "/livez" => up(now.abs_diff(last) <= health.window),
         "/readyz" => up(health.ready.load(Ordering::Relaxed)),
-        "/metrics" => (200, EXPOSITION, metrics.lock().unwrap_or_else(PoisonError::into_inner).render()),
+        "/metrics" => (200, EXPOSITION, lock(metrics).render()),
         _ => plain(404),
     }
 }

@@ -18,13 +18,14 @@ pub mod rollout;
 pub mod server;
 pub mod state;
 
-pub const NAME: &str = "watchtower-k8s";
+pub(crate) const NAME: &str = "watchtower-k8s";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const ENABLE: &str = "watchtower-k8s/enable";
 pub const MONITOR_ONLY: &str = "watchtower-k8s/monitor-only";
 pub const CONTAINERS: &str = "watchtower-k8s/containers";
 pub const COOLDOWN: &str = "watchtower-k8s/cooldown";
+pub(crate) const SETTINGS: [&str; 4] = [ENABLE, MONITOR_ONLY, CONTAINERS, COOLDOWN];
 pub const STATE: &str = "watchtower-k8s/state";
 pub const RESTARTED_AT: &str = "watchtower-k8s/restartedAt";
 pub const IMAGES: &str = "watchtower-k8s/images";
-pub const PULL: &str = "watchtower-pull-";
+pub(crate) const PULL: &str = "watchtower-pull-";

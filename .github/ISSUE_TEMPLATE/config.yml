@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Why was my app not updated?
+    url: https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated
+    about: Every status and code, and what to do about it. The rest of the documentation is in the wiki too.
   - name: Report a security problem
     url: https://github.com/Paulus1337/Watchtower-K8s/security/advisories/new
     about: Report privately. Never post credentials, tokens or internal host names in public issues.

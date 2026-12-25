@@ -1,7 +1,9 @@
+pub(crate) const DAY: u64 = 86_400;
+pub(crate) const MONTH: u64 = 2_592_000;
 const SHAPE: &[u8] = b"0000-00-00T00:00:00Z";
 
 pub fn format(seconds: u64) -> String {
-    let (days, rest) = (seconds / 86400 + 719_468, seconds % 86400);
+    let (days, rest) = (seconds / DAY + 719_468, seconds % DAY);
     let (era, day_of_era) = (days / 146_097, days % 146_097);
     let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
@@ -36,7 +38,7 @@ pub fn parse(text: &str) -> Option<u64> {
     let day_of_year = ((153 * shifted + 2) / 5 + day).checked_sub(1)?;
     let day_of_era = year % 400 * 365 + year % 400 / 4 - year % 400 / 100 + day_of_year;
     let days = (year / 400 * 146_097 + day_of_era).checked_sub(719_468)?;
-    let seconds = days * 86400 + hour * 3600 + minute * 60 + second;
+    let seconds = days * DAY + hour * 3600 + minute * 60 + second;
     (format(seconds) == text).then_some(seconds)
 }
 
@@ -53,7 +55,7 @@ pub fn duration(text: &str) -> Option<u64> {
             b's' => 1,
             b'm' => 60,
             b'h' => 3600,
-            b'd' => 86_400,
+            b'd' => DAY,
             b'w' => 604_800,
             _ => return None,
         };

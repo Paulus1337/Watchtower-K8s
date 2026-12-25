@@ -27,7 +27,7 @@ fn component(text: &str) -> bool {
     text.starts_with(word) && text.ends_with(word) && text.split(word).all(separator)
 }
 
-fn split(text: &str) -> (&str, Option<&str>) {
+pub(crate) fn split(text: &str) -> (&str, Option<&str>) {
     match text.rsplit_once(':') {
         Some((host, port)) if !port.contains(']') => (host, Some(port)),
         _ => (text, None),
