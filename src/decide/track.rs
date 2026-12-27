@@ -1,14 +1,19 @@
-use super::codes::{RECALLED, SUPERSEDED};
+use super::answers::Like;
+use super::codes::{RECALLED, SUPERSEDED, some};
 use super::entries::{at, close, repair, turn};
 use super::pods::own;
-use super::{Field, LOOKUPS, Member, PULLING, Run, STEADY};
+use super::{LOOKUPS, Member, PULLING, Run, STEADY};
 use crate::kube::{Kind, Pod};
 use crate::reference;
-use crate::registry::Class;
 use crate::state::{Entry, Rollout, State, Status, Verdict};
 use crate::{RESTARTED_AT, STATE, clock, report, rollout};
+use std::collections::BTreeSet;
 
 const BACK: usize = 900;
+const STUCK: &str = ", then delete the pods that do not come up";
+const STRAYS: &str = "these pods started another image than the one that was rolled, their node had it under the tag: ";
+const UNSEEN: &str = "no pod reports the new image of: ";
+const VAGUE: &str = "not every pod could be compared with the new image of: ";
 
 impl Run<'_> {
     pub(super) fn recall(&mut self, state: &mut State) {
@@ -98,6 +103,9 @@ impl Run<'_> {
     }
 
     fn forget(&self, state: &mut State, reason: &str) {
+        for entry in state.containers.values_mut().filter(|entry| entry.status == Status::Rolling) {
+            entry.verdict = if reason == SUPERSEDED { Verdict::Undone } else { entry.verdict };
+        }
         turn(state, at(Status::Rolling), Status::Unverified, reason);
         state.rollout = None;
     }
@@ -113,51 +121,79 @@ impl Run<'_> {
             matches!(entry.status, Status::Rolling | Status::Failed) || entry.verdict == Verdict::Failed
         };
         let members = self.members(state, &judged);
+        let back = self.back(state, "", members.keys().map(|name| name.len() + 2).sum());
         let checked = members.iter().map(|(name, member)| self.verified(pods, name, member, late));
         let checked: Vec<Option<bool>> = checked.collect();
         let Some(checked) = checked.into_iter().collect::<Option<Vec<bool>>>() else {
             return !current.failed;
         };
         state.rollout = None;
-        let (mut names, mut unsure, mut reset) = (Vec::new(), Vec::new(), "");
+        let (mut names, mut strays) = (Vec::new(), BTreeSet::new());
+        let (mut unseen, mut vague) = (Vec::new(), Vec::new());
         for ((name, member), verified) in members.into_iter().zip(checked) {
-            if self.field(&member) == Field::Reverted {
-                reset = ", another tool put the image field back";
+            let cached = !verified && !member.container.always();
+            let (astray, fine) = if cached { self.astray(pods, &name, &member) } else { (Vec::new(), verified) };
+            let verdict = if fine { Verdict::Good } else { member.entry.verdict };
+            let status = if verified { Status::Current } else { Status::Unverified };
+            let open = (!verified && astray.is_empty()).then(|| name.clone());
+            if fine {
+                vague.extend(open)
+            } else {
+                unseen.extend(open)
             }
-            let (status, verdict) =
-                if verified { (Status::Current, Verdict::Good) } else { (Status::Unverified, member.entry.verdict) };
-            unsure.extend((!verified).then(|| name.clone()));
+            strays.extend(astray);
             names.push(name.clone());
             state.containers.insert(name, Entry { status, verdict, ..member.entry });
         }
-        if !unsure.is_empty() {
-            let text = format!("no pod reports the new image of: {}{reset}", unsure.join(", "));
-            self.say(report::UPDATE_UNVERIFIED, text);
-        } else if !names.is_empty() {
-            self.say(report::UPDATED, names.join(", "));
+        let lists = [(STRAYS, some(strays.iter())), (UNSEEN, unseen.join(", ")), (VAGUE, vague.join(", "))];
+        let doubts: Vec<_> = lists.into_iter().filter(|(_, list)| !list.is_empty()).collect();
+        for (text, list) in &doubts {
+            self.say(report::UPDATE_UNVERIFIED, format!("{text}{list}"));
+        }
+        if doubts.is_empty() && !names.is_empty() {
+            self.say(report::UPDATED, format!("{}{back}", names.join(", ")));
         }
         false
     }
 
     fn verified(&mut self, pods: &[Pod], name: &str, member: &Member, late: bool) -> Option<bool> {
-        let (reference, entry) = (&member.reference, &member.entry);
-        let wanted = self.relevant(&entry.content);
+        let (reference, entry, every) = (&member.reference, &member.entry, !member.container.always());
+        let known = self.named(&entry.content);
         let seen = own(pods, name, &reference.name());
-        let runs = |digest: &String| *digest == entry.applied || wanted.contains(digest);
-        if member.written == entry.applied || seen.is_empty() || seen.iter().any(runs) {
+        let runs = |digest: &&String| **digest == entry.applied || known.contains(*digest);
+        let (there, rest): (Vec<&String>, Vec<&String>) = seen.iter().partition(runs);
+        if member.written == entry.applied || rest.is_empty() || !every && !there.is_empty() {
             return Some(true);
         }
-        let found: Vec<_> = seen.iter().take(LOOKUPS).map(|digest| self.content(reference, digest)).collect();
-        let found = found.into_iter().collect::<Option<Vec<_>>>()?;
-        let shares = |content: &Vec<String>| self.relevant(content).iter().any(|digest| wanted.contains(digest));
-        let same = |found: &Result<Vec<String>, Class>| found.as_ref().is_ok_and(shares);
-        let answered = |found: &Result<Vec<String>, Class>| matches!(found, Ok(_) | Err(Class::NotFound));
-        let verified = found.iter().any(same);
+        let found = rest.iter().take(LOOKUPS).map(|digest| self.akin(reference, digest, &entry.content, true));
+        let found = found.collect::<Vec<_>>().into_iter().collect::<Option<Vec<_>>>()?;
+        let same = |found: &Like| matches!(found, Like::Same);
+        let answered = |found: &Like| !matches!(found, Like::Unread);
+        let verified = if every { rest.len() <= LOOKUPS && found.iter().all(same) } else { found.iter().any(same) };
         (verified || late || found.iter().all(answered)).then_some(verified)
     }
 
+    fn astray(&mut self, pods: &[Pod], name: &str, member: &Member) -> (Vec<String>, bool) {
+        let (reference, entry) = (&member.reference, &member.entry);
+        let mut same = |digest: String| {
+            if digest == entry.applied {
+                return Some(true);
+            }
+            match self.akin(reference, &digest, &entry.content, false)? {
+                Like::Same => Some(true),
+                Like::Other => Some(false),
+                _ => None,
+            }
+        };
+        let shown = |pod: &Pod| own(std::slice::from_ref(pod), name, &reference.name()).into_iter().next();
+        let judged: Vec<(&Pod, Option<bool>)> = pods.iter().filter_map(|pod| Some((pod, same(shown(pod)?)))).collect();
+        let strays = judged.iter().filter(|(_, same)| *same == Some(false)).map(|(pod, _)| pod.name.clone());
+        (strays.collect(), judged.iter().any(|(_, same)| *same == Some(true)))
+    }
+
     fn lose(&mut self, state: &mut State, current: &Rollout, cause: &str) {
-        let text = format!("{cause}{}", self.back(state));
+        let more = if self.input.workload.kind == Kind::StatefulSet { STUCK } else { "" };
+        let text = format!("{cause}{}", self.back(state, more, cause.len()));
         for entry in state.containers.values_mut().filter(|entry| entry.status == Status::Rolling) {
             (entry.status, entry.verdict) = (Status::Failed, Verdict::Failed);
         }
@@ -166,7 +202,7 @@ impl Run<'_> {
         self.say(report::UPDATE_FAILED, text);
     }
 
-    fn back(&self, state: &State) -> String {
+    fn back(&self, state: &State, more: &str, used: usize) -> String {
         let w = self.input.workload;
         let part = |(name, Member { container, entry, .. }): (&String, &Member)| {
             let other = !entry.previous.is_empty() && entry.previous != entry.applied;
@@ -175,9 +211,8 @@ impl Run<'_> {
         let broken = |entry: &Entry| entry.status == Status::Rolling || entry.verdict == Verdict::Failed;
         let parts: String = self.members(state, &broken).iter().filter_map(part).collect();
         let kind = w.kind.name().to_lowercase();
-        let more = if w.kind == Kind::StatefulSet { ", then delete the pods that do not come up" } else { "" };
         let command = format!("; to go back: kubectl set image -n {} {kind}/{}{parts}{more}", w.namespace, w.name);
-        match (parts.is_empty(), command.len() > BACK) {
+        match (parts.is_empty(), used + command.len() > BACK) {
             (true, _) => String::new(),
             (_, true) => format!("; to go back: the old digests are \"previous\" in the annotation {STATE}"),
             _ => command,

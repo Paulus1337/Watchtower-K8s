@@ -8,7 +8,8 @@ use crate::registry::sha256;
 use crate::rollout::{self, Pull};
 use crate::state::State;
 
-const UNPULLED: &str = "the app is restarted without pulling the image first, unless it is a DNS server";
+const UNPULLED: &str = "with imagePullPolicy Always the app is restarted without pulling the image first, unless it \
+                        is a DNS server; with IfNotPresent it is not updated";
 const STATES: usize = 16 << 20;
 const UNSURE: usize = 100;
 
@@ -84,7 +85,9 @@ impl Pass<'_, '_> {
         }
         let timeout = self.config.rollout_timeout.max(decide::PULLING);
         let end = |limit: u64| (self.uptime)().saturating_add(limit.saturating_mul(2));
-        let (until, turn) = (end(rollout::limit(workload, timeout)), end(timeout));
+        let margin = if decide::pulling(state) { decide::PULLING } else { 0 };
+        let until = end(rollout::limit(workload, timeout)).saturating_add(margin);
+        let turn = end(timeout);
         *memory.shares.entry(workload.namespace.clone()).or_default() += usize::from(self.full || capacity);
         let (since, first) = (self.log.now, if capacity { turn } else { 0 });
         let open = || Open { workload: workload.identity(), since, until, turn: first };
@@ -118,7 +121,8 @@ impl Pass<'_, '_> {
 
     fn pull(&mut self, workload: &Workload, pulls: &[Pull]) {
         for pull in pulls {
-            match self.api.pull(&workload.namespace, &pull.pod, &rollout::pull(pull)) {
+            let body = rollout::pull(pull, &workload.namespace, &self.memory.key);
+            match self.api.pull(&workload.namespace, &pull.pod, &body) {
                 Ok(()) | Err(Failure::Gone) => {}
                 Err(failure) if refused(&failure) => {
                     let pairs = [

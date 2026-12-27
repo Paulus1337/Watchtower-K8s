@@ -6,24 +6,26 @@ Events are on the app: `kubectl describe deployment web`, or `kubectl get events
 | --- | --- | --- |
 | `UpdateAvailable` | Normal | A new image was found, with the old and new digest and the time it can be used. When the old one was [loaded by hand](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits#what-about-images-that-i-load-on-a-node-myself), its image ID stands in the place of a digest. |
 | `Updating` | Normal | The pods are being replaced. |
-| `Updated` | Normal | The rollout finished, and the pods stay up with the new image. |
-| `UpdateUnverified` | Warning | The rollout finished, but no pod reports the new image. Usually the nodes pull through a mirror or cache that is behind. It is not rolled again for this image. Or the app was scaled to 0 before its new pods could be checked. |
-| `UpdateFailed` | Warning | The image could not be pulled, the cluster refused the update, or the rollout failed, took too long or was superseded. |
+| `Updated` | Normal | The rollout finished, and the pods stay up with the new image. When there is an older image to go back to, the message ends with the command for it. |
+| `UpdateUnverified` | Warning | The rollout finished, but not every pod is known to run the new image. With `IfNotPresent` the message names the pods that started another image, which their node had under the tag, for example because that node had no pod of the app when the tag was pulled: the nodes then pull the tag once more and the app is restarted again, at once the first time and later at most once a week. With `Always`, usually the nodes pull through a mirror or cache that is behind, and the app is not restarted again for this image. Or the app was scaled to 0 before its new pods could be checked. |
+| `UpdateFailed` | Warning | The image or its tag could not be pulled on a node, a node got another image for the tag than the registry names, the cluster refused the update, or the rollout failed, took too long or was superseded. After a rollout that failed, the message ends with the command that goes back. |
+| `UpdateRolledBack` | Warning | An update of a [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) failed, and this member runs its old image again, held by a digest until the next new release. |
+| `RollbackFailed` | Warning | A group did not come back to its old images in time. The message has the commands to try by hand. |
 | `Skipped` | Warning | Something keeps the app from being followed or updated, with [the codes that say what](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated#reasons-and-codes). |
 
-The pull containers also make the Events `Pulling`, `Pulled` and sometimes `Failed` of the kubelet on the pods. They are listed by `kubectl describe pod` under `Ephemeral Containers`, always as failed to start, which is right: they are only there for the pull. They are gone when the pod is replaced. From Kubernetes 1.38 on the kubelet also counts such a start in its own metrics `kubelet_sync_result_errors_total` and `kubelet_pod_worker_errors_total`.
+The pull containers also make the Events `Pulling`, `Pulled` and sometimes `Failed` of the kubelet on the pods. They are listed by `kubectl describe pod` under `Ephemeral Containers`, always as failed to start, which is right: they are only there for the pull. An app with `IfNotPresent` gets up to two of them on each of its nodes for every try of a new image, one for the image and one for its tag. They are gone when the pod is replaced. From Kubernetes 1.38 on the kubelet also counts such a start in its own metrics `kubelet_sync_result_errors_total` and `kubelet_pod_worker_errors_total`.
 
 ## Log
 
 One line per report, with `key=value` pairs, on standard output. The digests are shortened here:
 
 ```text
-time=2026-12-19T10:00:00Z level=info msg=started version=0.2.0 listen=127.0.0.1:8080 interval=1h run_once=false all=true exclude_namespaces=kube-system,kube-public,kube-node-lease monitor_only=false dry_run=false cooldown=24h pull_first=true max_rollouts=1 rollout_timeout=30m platforms=auto pull_secrets=false auth_file=false ca_file=false notify=false log_level=info
+time=2026-12-19T10:00:00Z level=info msg=started version=0.3.0 listen=127.0.0.1:8080 interval=1h run_once=false all=true exclude_namespaces=kube-system,kube-public,kube-node-lease monitor_only=false dry_run=false cooldown=24h pull_first=true max_rollouts=1 rollout_timeout=30m platforms=auto pull_secrets=false auth_file=false ca_file=false notify=false log_level=info
 time=2026-12-19T10:00:01Z level=info msg=UpdateAvailable kind=Deployment namespace=default name=web container=app image=ghcr.io/example/app:stable old=sha256:1111... new=sha256:2222... text="app: ghcr.io/example/app:stable sha256:1111... to sha256:2222..., eligible at 2026-12-20T10:00:01Z"
 time=2026-12-19T10:00:01Z level=warn msg=lookup image=registry.example.com/team/api:stable result=Unauthorized detail="HEAD registry.example.com: status 401"
 time=2026-12-19T10:00:01Z level=info msg=summary workloads=12 containers=15 current=13 pending=1 available=0 held=1 pulling=0 rolling=0 failed=0 unverified=0
 time=2026-12-20T10:32:12Z level=info msg=Updating kind=Deployment namespace=default name=web text="app=sha256:2222..."
-time=2026-12-20T10:34:13Z level=info msg=Updated kind=Deployment namespace=default name=web text=app
+time=2026-12-20T10:34:13Z level=info msg=Updated kind=Deployment namespace=default name=web text="app; to go back: kubectl set image -n default deployment/web app=ghcr.io/example/app:stable@sha256:1111..."
 time=2026-12-21T04:10:40Z level=warn msg=UpdateFailed kind=Deployment namespace=default name=blog text="the progress deadline was exceeded; to go back: kubectl set image -n default deployment/blog php=docker.io/example/blog:2@sha256:3333..."
 ```
 
@@ -37,15 +39,15 @@ There is one generic webhook and nothing else: no built-in e-mail or chat servic
 - End the name of a receiver inside the cluster with `.svc`, as in `ntfy.tools.svc`: `ntfy.tools` alone may also be a host on the internet.
 - A run with news sends one POST; a run without news sends nothing. A failed POST is logged and counted, not repeated.
 - When the file with the URL cannot be used (it is missing, or it does not hold one http or https URL), a run without news says `webhook not ready` in the log, and a run with news says `webhook not sent` with the same cause.
-- With `--notify-format=text` the body is only the text, which suits ntfy, for example. Otherwise it is JSON, formatted here for reading:
+- With `--notify-format=text` the body is only the text, which suits ntfy, for example. Otherwise it is JSON, formatted here for reading and with a shortened digest:
 
 ```json
 {
   "version": 1,
   "title": "watchtower-k8s",
-  "text": "Updated Deployment default/web: app",
-  "message": "Updated Deployment default/web: app",
-  "content": "Updated Deployment default/web: app",
+  "text": "Updated Deployment default/web: app; to go back: kubectl set image -n default deployment/web app=ghcr.io/example/app:stable@sha256:1111...",
+  "message": "Updated Deployment default/web: app; to go back: kubectl set image -n default deployment/web app=ghcr.io/example/app:stable@sha256:1111...",
+  "content": "Updated Deployment default/web: app; to go back: kubectl set image -n default deployment/web app=ghcr.io/example/app:stable@sha256:1111...",
   "events": [
     {
       "reason": "Updated",
@@ -57,7 +59,7 @@ There is one generic webhook and nothing else: no built-in e-mail or chat servic
       "image": "",
       "old": "",
       "new": "",
-      "text": "app",
+      "text": "app; to go back: kubectl set image -n default deployment/web app=ghcr.io/example/app:stable@sha256:1111...",
       "time": "2026-12-20T10:34:13Z"
     }
   ]

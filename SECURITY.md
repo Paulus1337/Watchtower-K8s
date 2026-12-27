@@ -17,7 +17,7 @@ In scope:
 - A request to a registry, a token service or another address that the [documentation](https://github.com/Paulus1337/Watchtower-K8s/wiki) does not describe, or registry credentials sent anywhere else than the registry they were configured for and its token service.
 - A credential, token or secret that shows up in a log line, an Event, a metric, the state annotation or a notification.
 - A way for someone who can only edit workloads in one namespace to make the controller roll workloads in another namespace, read Secrets they cannot read themselves, or reach addresses inside the cluster or on the node.
-- A change to a workload other than the documented annotations and the digest behind the tag, a pull container that runs anything of the image, or a rollout that the documented rules should have prevented.
+- A change to a workload other than the documented annotations, a digest that the controller writes into an image field, a pull container that runs anything of the image, or a rollout that the documented rules should have prevented.
 - A restart loop, or an update that is rolled although the rules of the documentation say it should wait or be skipped.
 - Problems in the published container image, its signature, its provenance or the release process.
 

@@ -3,6 +3,7 @@
 - [Install, update, uninstall](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install)
 - [Minimal access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access)
 - [How it works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works)
+- [Apps that belong together](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups)
 - [Why was my app not updated](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated)
 - [Settings](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings)
 - [Registries](https://github.com/Paulus1337/Watchtower-K8s/wiki/Registries)

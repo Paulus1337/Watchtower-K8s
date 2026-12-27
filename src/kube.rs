@@ -86,7 +86,9 @@ pub struct Workload {
     pub paused: bool,
     pub on_delete: bool,
     pub partition: i64,
+    pub min_ready: i64,
     pub deadline: bool,
+    pub finished: bool,
     pub generation: i64,
     pub observed: i64,
     pub replicas: i64,
@@ -120,14 +122,22 @@ impl Workload {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pod {
     pub name: String,
+    pub node: String,
+    pub runtime: String,
     pub ready: bool,
     pub changed: u64,
     pub since: Option<u64>,
     pub secrets: Vec<String>,
     pub images: Vec<(String, String)>,
     pub pulls: Vec<(String, bool)>,
+    pub pulled: Vec<(String, String)>,
     pub blind: bool,
     pub unscheduled: bool,
+    pub ip: String,
+    pub port: u16,
+    pub created: u64,
+    pub crashed: bool,
+    pub empty: bool,
 }
 
 #[derive(Clone, Default, PartialEq)]

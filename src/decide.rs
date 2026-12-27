@@ -3,10 +3,12 @@ mod codes;
 mod container;
 mod entries;
 mod first;
+pub mod group;
 mod members;
 mod pods;
 mod pull;
 mod repairs;
+mod stage;
 mod start;
 mod track;
 
@@ -22,11 +24,13 @@ use codes::{ALREADY_CURRENT, IMAGE_ID_UNKNOWN, INVALID_CONFIG, NOT_RUNNING, NOT_
 use codes::{RECALLED, STATE_INVALID, STATE_VERSION, STUCK, base, describe};
 use entries::{former, postpone};
 use members::restarts;
+use stage::CONTAINERD;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub use codes::{PULL_SECRET_FORBIDDEN, REMEDIES};
+pub use codes::{GROUP_INVALID, PULL_SECRET_FORBIDDEN, REMEDIES};
 
 const NIGHT: u64 = DAY - 3600;
+const WEEK: u64 = 7 * DAY;
 const STEADY: u64 = 60;
 const LOOKUPS: usize = 4;
 pub(crate) const PULLING: u64 = 600;
@@ -63,7 +67,6 @@ pub struct Past {
     pub image: String,
     pub applied: String,
     pub content: String,
-    pub pinned: bool,
 }
 
 impl Past {
@@ -91,6 +94,7 @@ pub struct Input<'a> {
     pub halted: bool,
     pub capacity: bool,
     pub pull: bool,
+    pub grouped: bool,
     pub settings: &'a Settings,
 }
 
@@ -134,7 +138,7 @@ pub fn applied(state: &State) -> BTreeMap<String, String> {
 
 pub fn past(entry: &Entry, platforms: &[String]) -> Past {
     let content = fingerprint(&state::relevant(&entry.content, platforms));
-    Past { image: sha256(&entry.image), applied: entry.applied.clone(), content, pinned: !entry.pin.is_empty() }
+    Past { image: sha256(&entry.image), applied: entry.applied.clone(), content }
 }
 
 pub fn remember(uid: &str, before: &BTreeMap<String, String>, state: &State, platforms: &[String], last: &mut Last) {
@@ -223,7 +227,6 @@ impl<'a> Wishes<'a> {
 enum Field {
     Kept,
     Undone,
-    Reverted,
 }
 
 struct Member<'a> {
@@ -247,6 +250,8 @@ struct Run<'a> {
     frozen: bool,
     blocked: bool,
     recalled: bool,
+    closing: bool,
+    told: BTreeSet<String>,
     stranded: BTreeSet<String>,
     repairs: BTreeSet<String>,
     codes: BTreeMap<String, BTreeSet<String>>,
@@ -260,11 +265,12 @@ impl<'a> Run<'a> {
         let dns = any(|container| container.dns);
         let resolver = dns && (!input.pull || any(Container::always));
         let reserve = (w.kind == Kind::StatefulSet).then_some(STATEFUL).or(resolver.then_some(RESOLVER));
-        let reserve = reserve.filter(|_| !wishes.monitor && !wishes.explicit);
+        let monitor = wishes.monitor || input.grouped;
+        let reserve = reserve.filter(|_| !monitor && !wishes.explicit);
         Run {
             input,
             explicit: wishes.explicit,
-            monitor: wishes.monitor || reserve.is_some(),
+            monitor: monitor || reserve.is_some(),
             reserve,
             cooldown: wishes.cooldown,
             selected: wishes.selected.clone(),
@@ -275,6 +281,8 @@ impl<'a> Run<'a> {
             frozen: false,
             blocked: false,
             recalled: false,
+            closing: false,
+            told: BTreeSet::new(),
             stranded: BTreeSet::new(),
             repairs: BTreeSet::new(),
             codes: BTreeMap::new(),
@@ -289,7 +297,8 @@ impl<'a> Run<'a> {
 
     fn failed(&mut self, class: Class, container: &str) {
         self.code(&format!("{STUCK}:{}", class.name()), container);
-        self.blocked |= self.input.workload.containers.iter().any(|other| other.name == container && restarts(other));
+        let unchecked = |other: &Container| other.name == container && restarts(other) && other.always();
+        self.blocked |= self.input.workload.containers.iter().any(unchecked);
     }
 
     fn need(&mut self, need: Need) {
@@ -303,6 +312,12 @@ impl<'a> Run<'a> {
             self.need(Need::Pods);
         }
         self.input.pods
+    }
+
+    fn served(&self) -> bool {
+        let known = |pod: &&Pod| !pod.runtime.is_empty();
+        let proven = |pods: &[Pod]| pods.iter().filter(known).all(|pod| pod.runtime == CONTAINERD);
+        self.input.pull && self.input.pods.is_none_or(proven)
     }
 
     fn report(&mut self, reason: &'static str, text: String, report: Report) {
@@ -373,6 +388,8 @@ pub fn evaluate(input: &Input) -> Output {
         return run.finish(stored.clone(), &stored, true);
     }
     let mut state = stored.clone();
+    run.told = stored.warn.split(',').map(|code| base(code).to_string()).collect();
+    run.closing = stored.rollout.is_some();
     let refused = w.owned || !wishes.invalid.is_empty();
     run.recall(&mut state);
     run.abandon(&mut state, refused);

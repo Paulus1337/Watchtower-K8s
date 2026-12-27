@@ -1,11 +1,12 @@
 use super::codes::{IMAGE_ID_UNKNOWN, NO_PLATFORM, NOT_RUNNING, NOT_SETTLED, SHORT_NAME, STATE_LOST};
 use super::container::{Early, sure};
+use super::members::cached;
 use super::pods::{foreign, idle, loaded, own, running};
 use super::{Member, Run};
 use crate::kube::Pod;
 use crate::registry::Class;
 use crate::rollout;
-use crate::state::{self, Entry};
+use crate::state::{self, Entry, Verdict};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow::{Break, Continue};
 
@@ -57,7 +58,8 @@ impl Run<'_> {
         };
         if self.last(name, &entry.image).is_some_and(|past| past.applied == tag) {
             self.code(STATE_LOST, name);
-            return Continue(self.undone(container, baseline));
+            let verdict = if cached(container) { Verdict::Undone } else { baseline.verdict };
+            return Continue(Entry { verdict, ..baseline });
         }
         let (candidate, candidate_content) = (tag.to_string(), new);
         Continue(Entry { applied, content, candidate, candidate_content, since: now, first: now, ..entry.clone() })

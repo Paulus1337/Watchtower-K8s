@@ -1,9 +1,9 @@
 use super::codes::{NAMESPACE_HALTED, NO_PLATFORM, NOT_RUNNING, NOT_SETTLED, REPAIR, ROLLOUT_LIMIT};
-use super::entries::{adopt, repair, retry, target, turn};
+use super::entries::{adopt, repair, target, turn, unserved};
 use super::members::restarts;
 use super::pods::placed;
 use super::pull::pairs;
-use super::{Member, NIGHT, Run};
+use super::{Member, Run};
 use crate::kube::Container;
 use crate::state::{Entry, Rollout, State, Status};
 use crate::{report, rollout};
@@ -25,11 +25,10 @@ impl Run<'_> {
             .or((free && self.busy && !unseen).then_some(NOT_SETTLED))
             .or((free && input.halted).then_some(NAMESPACE_HALTED));
         if gate.is_none() && !later {
-            let Some(pods) = self.pods() else {
-                return;
+            let pods = self.pods().unwrap_or_default();
+            let unknown = |(name, container): (&&str, &&Container)| {
+                restarts(container) && container.always() && !state.containers.contains_key(*name)
             };
-            let unknown =
-                |(name, container): (&&str, &&Container)| restarts(container) && !state.containers.contains_key(*name);
             let strange = self.selected.iter().any(unknown) && !self.down();
             if !strange && names.iter().any(|name| placed(pods, name)) {
                 self.go(state, chosen, since);
@@ -47,14 +46,12 @@ impl Run<'_> {
     fn ripe(&mut self, state: &State) -> Option<(BTreeSet<String>, u64)> {
         let now = self.input.now;
         let urgent = |name: &String| self.repairs.contains(name) || self.stranded.contains(name);
-        let rest = |name: &String, entry: &Entry| {
-            if self.repairs.contains(name) { entry.repair_failed_at.saturating_add(NIGHT) } else { retry(entry) }
-        };
-        let rested = |name: &String, entry: &Entry| entry.status == Status::Pending && now >= rest(name, entry);
+        let rested = |name: &String, entry: &Entry| entry.status == Status::Pending && now >= self.again(name, entry);
         let ready =
             |(name, entry): &(&String, &Entry)| rested(name, entry) && (urgent(name) || now >= self.eligible(entry));
         let (ripe, others): (Vec<_>, Vec<_>) = state.containers.iter().partition(ready);
-        let brought = self.members(state, &|entry| entry.reason == NO_PLATFORM || !entry.candidate.is_empty());
+        let waits = |entry: &Entry| entry.reason == NO_PLATFORM || !entry.candidate.is_empty() && !unserved(entry);
+        let brought = self.members(state, &waits);
         let early = others.iter().any(|(name, _)| brought.get(*name).is_some_and(Member::restarts));
         let cooling = others.iter().any(|(name, entry)| rested(name, entry));
         let hurry = ripe.iter().any(|(name, _)| urgent(name));

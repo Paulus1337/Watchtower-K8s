@@ -3,6 +3,7 @@ use crate::state::CONTAINERS;
 use crate::{clock, config};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
 const KEPT: usize = 64 << 10;
 const STATE: usize = 256 << 10;
@@ -120,8 +121,8 @@ pub(super) fn build(kind: Kind, object: &Value) -> Option<Workload> {
         Kind::DaemonSet => ("/status/updatedNumberScheduled", "/status/numberAvailable"),
         _ => ("/status/updatedReplicas", "/status/availableReplicas"),
     };
-    let stuck = |condition: &Value| {
-        text(condition, "/type") == "Progressing" && text(condition, "/reason") == "ProgressDeadlineExceeded"
+    let progress = |reason: &'static str| {
+        move |condition: &Value| text(condition, "/type") == "Progressing" && text(condition, "/reason") == reason
     };
     let template = pairs(object, "/spec/template/metadata/annotations", OWN);
     let settings = template.clone().into_iter().filter(|(key, _)| crate::SETTINGS.contains(&key.as_str()));
@@ -141,7 +142,9 @@ pub(super) fn build(kind: Kind, object: &Value) -> Option<Workload> {
         paused: flag(object, "/spec/paused"),
         on_delete: text(object, "/spec/updateStrategy/type") == "OnDelete",
         partition: number(object, "/spec/updateStrategy/rollingUpdate/partition"),
-        deadline: items(object, "/status/conditions").any(stuck),
+        min_ready: number(object, "/spec/minReadySeconds").max(0),
+        deadline: items(object, "/status/conditions").any(progress("ProgressDeadlineExceeded")),
+        finished: items(object, "/status/conditions").any(progress("NewReplicaSetAvailable")),
         generation: number(object, "/metadata/generation"),
         observed: number(object, "/status/observedGeneration"),
         replicas: object.pointer("/spec/replicas").and_then(Value::as_i64).unwrap_or(1),
@@ -189,35 +192,77 @@ fn pulls(object: &Value) -> Vec<(String, bool)> {
     own.map(|name| (name.clone(), done.contains(&name))).collect()
 }
 
+fn fetched(object: &Value) -> Vec<(String, String)> {
+    let own = |status: &&Value| text(status, "/name").starts_with(crate::PULL);
+    let shown = |status: &Value| Some((text(status, "/name"), named(status, "/imageID")?));
+    items(object, "/status/ephemeralContainerStatuses").filter(own).filter_map(shown).collect()
+}
+
+fn runtime(object: &Value) -> String {
+    let lists = ["/status/containerStatuses", "/status/initContainerStatuses", "/status/ephemeralContainerStatuses"];
+    let ids = lists.iter().flat_map(|path| items(object, path)).map(|status| text(status, "/containerID"));
+    let mut schemes = ids.filter_map(|id| id.split_once("://").map(|(scheme, _)| scheme.to_string()));
+    schemes.next().unwrap_or_default()
+}
+
 pub(super) fn member(workload: &Workload, object: &Value) -> Option<Pod> {
     let ended = matches!(text(object, "/status/phase").as_str(), "Failed" | "Succeeded");
     let name = named(object, "/metadata/name")?;
     if ended || present(object, "/metadata/deletionTimestamp") || !belongs(workload, object) {
         return None;
     }
-    let statuses = items(object, "/status/containerStatuses").chain(items(object, "/status/initContainerStatuses"));
     let secrets = items(object, "/spec/imagePullSecrets").map(|secret| text(secret, "/name"));
     let ready = items(object, "/status/conditions").find(|condition| text(condition, "/type") == "Ready");
     let changed = ready.map(|condition| text(condition, "/lastTransitionTime")).unwrap_or_default();
-    let times = [changed, text(object, "/metadata/creationTimestamp")];
-    let pulls = pulls(object);
+    let created = clock::parse(&text(object, "/metadata/creationTimestamp")).unwrap_or_default();
+    let (pulls, node) = (pulls(object), text(object, "/spec/nodeName"));
     let pod = Pod {
         name,
+        runtime: runtime(object),
         ready: ready.is_some_and(|condition| text(condition, "/status") == "True"),
-        changed: times.iter().find_map(|time| clock::parse(time)).unwrap_or_default(),
+        changed: clock::parse(&changed).unwrap_or(created),
         since: running(object),
         secrets: secrets.filter(|secret| (1..=SUBDOMAIN).contains(&secret.len())).take(SECRETS).collect(),
-        images: statuses.flat_map(images).collect(),
+        images: statuses(object).flat_map(images).collect(),
         blind: !pulls.is_empty() && items(object, "/status/ephemeralContainerStatuses").next().is_none(),
         pulls,
-        unscheduled: named(object, "/spec/nodeName").is_none(),
+        pulled: fetched(object),
+        unscheduled: node.is_empty(),
+        node,
+        ip: Some(text(object, "/status/podIP")).filter(|ip| ip.parse::<IpAddr>().is_ok()).unwrap_or_default(),
+        port: port(object),
+        created,
+        crashed: statuses(object).any(crashed),
+        empty: !statuses(object).any(started),
     };
     Some(pod).filter(|pod| size(pod) <= KEPT)
 }
 
+fn statuses(object: &Value) -> impl Iterator<Item = &Value> {
+    items(object, "/status/containerStatuses").chain(items(object, "/status/initContainerStatuses"))
+}
+
+fn port(object: &Value) -> u16 {
+    let ports = items(object, "/spec/containers").flat_map(|container| items(container, "/ports"));
+    let tcp = ports.filter(|port| matches!(text(port, "/protocol").as_str(), "" | "TCP"));
+    let mut numbers = tcp.filter_map(|port| u16::try_from(number(port, "/containerPort")).ok());
+    numbers.find(|port| *port > 0).unwrap_or_default()
+}
+
+fn crashed(status: &Value) -> bool {
+    let reason = text(status, "/state/waiting/reason");
+    let failing = reason.ends_with("BackOff") || reason.ends_with("Error");
+    failing || number(status, "/restartCount") > 0 && !flag(status, "/ready")
+}
+
+fn started(status: &Value) -> bool {
+    named(status, "/imageID").is_some() || present(status, "/state/running") || present(status, "/state/terminated")
+}
+
 pub(super) fn size(pod: &Pod) -> usize {
-    let images = pod.images.iter().flat_map(|(name, image)| [name, image]);
-    weight(images.chain(&pod.secrets).chain(pod.pulls.iter().map(|(name, _)| name)).chain([&pod.name]))
+    let images = pod.images.iter().chain(&pod.pulled).flat_map(|(name, image)| [name, image]);
+    let single = [&pod.name, &pod.node, &pod.runtime];
+    weight(images.chain(&pod.secrets).chain(pod.pulls.iter().map(|(name, _)| name)).chain(single))
 }
 
 fn images(status: &Value) -> impl Iterator<Item = (String, String)> + use<> {
@@ -228,10 +273,7 @@ fn images(status: &Value) -> impl Iterator<Item = (String, String)> + use<> {
 }
 
 fn pulled(status: &Value) -> bool {
-    named(status, "/imageID").is_some()
-        || present(status, "/state/running")
-        || present(status, "/state/terminated")
-        || PULLED.contains(&text(status, "/state/waiting/reason").as_str())
+    started(status) || PULLED.contains(&text(status, "/state/waiting/reason").as_str())
 }
 
 pub(super) fn platform(node: &Value) -> Option<String> {

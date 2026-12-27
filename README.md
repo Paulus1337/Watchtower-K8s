@@ -40,8 +40,9 @@ kubectl annotate deployment web -n default watchtower-k8s/enable=false
 
 ## What it does
 
-- **Follows any tag**, with `imagePullPolicy: IfNotPresent` and with `Always`. Your manifests keep their plain tags.
+- **Follows any tag**, with `imagePullPolicy: IfNotPresent` (on nodes with containerd) and with `Always`. The image field keeps your tag, also in the cluster: no digest is written, except on the way back of a group.
 - **Takes care**: it waits a day, pulls before it restarts anything, and updates one app at a time.
+- **Updates apps that belong together as one release**, such as the parts of a network plugin: in your order, and all of them back when the new release fails ([groups](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups)).
 - **Tells you** in Kubernetes Events, its log, metrics or a webhook. When an update fails, the message has the command that goes back.
 - **Only reports** new images of StatefulSets, and leaves the core apps in `kube-system` alone, unless you ask for more.
 

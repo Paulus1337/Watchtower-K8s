@@ -54,6 +54,10 @@ fn parts(image: &str) -> (&str, Option<&str>, Option<&str>) {
     }
 }
 
+pub fn plain(image: &str) -> &str {
+    image.split_once('@').map_or(image, |(rest, _)| rest)
+}
+
 pub fn pinned(image: &str, digest: &str) -> String {
     let (name, tag, _) = parts(image);
     format!("{name}:{}@{digest}", tag.unwrap_or("latest"))

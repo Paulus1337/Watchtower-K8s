@@ -1,4 +1,4 @@
-**Public images** need no setup. The controller asks without an account, as your nodes do. This works for Docker Hub, GitHub (ghcr.io), Quay and every other registry that follows the standard protocol.
+**Public images** need no setup. The controller asks without an account, as your nodes do. This works for Docker Hub, GitHub (ghcr.io), Quay, GitLab, Harbor and every other registry that follows the standard protocol, also one of your own.
 
 For the rest, pick what fits:
 
@@ -9,6 +9,7 @@ For the rest, pick what fits:
 | A log line `credentials not sent to realm ...` | [Token services on another host](#token-services-on-another-host) |
 | Your own registry at home or in the cluster | [Private addresses, private CA and plain HTTP](#private-addresses-private-ca-and-plain-http) |
 | Images such as `localhost:32000/app` | [Node-local registries](#node-local-registries-such-as-the-microk8s-addon) |
+| Nodes that pull through a mirror, or the code `NodeTag` | [Node-local registries](#node-local-registries-such-as-the-microk8s-addon), the last paragraph |
 | `RateLimited` or `Budget` for Docker Hub | [Docker Hub rate limits](#docker-hub-rate-limits) |
 
 ## Pull secrets
@@ -35,7 +36,38 @@ With `--auth-file` the controller gets its own credentials and needs no right to
 
 Pull secrets come first, then the file. Entries are matched to image names in the way the kubelet does it, and without a match the controller asks without an account.
 
-Registries that give out short-lived passwords through a cloud identity (Amazon ECR private registries, for example) work only with a credential that does not expire.
+Registries that give out short-lived passwords through a cloud identity (Amazon ECR private registries, for example) work only with a credential that does not expire, or with a file that something renews for you, as below.
+
+### Credentials from Vault or another secret store
+
+The file does not have to come from a Secret. The controller reads it again at every run, so anything that writes a `config.json` into a volume of its pod works: an init container that fetches the credential once, or a sidecar that renews it (Vault Agent, External Secrets, a CSI driver). No restart is needed when the file changes.
+
+With the [Vault Agent injector](https://developer.hashicorp.com/vault/docs/platform/k8s/injector), these annotations on the pod template of the controller are enough. They add an init container that writes `/vault/secrets/config.json`:
+
+```yaml
+spec:
+  template:
+    metadata:
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/agent-pre-populate-only: "true"
+        vault.hashicorp.com/role: watchtower-k8s
+        vault.hashicorp.com/agent-inject-secret-config.json: secret/data/registry
+        vault.hashicorp.com/agent-inject-template-config.json: |
+          {{- with secret "secret/data/registry" -}}
+          {"auths": {"harbor.example.com": {"username": "{{ .Data.data.username }}", "password": "{{ .Data.data.password }}"}}}
+          {{- end -}}
+    spec:
+      containers:
+        - name: watchtower-k8s
+          env:
+            - name: WATCHTOWER_AUTH_FILE
+              value: /vault/secrets/config.json
+```
+
+Leave `agent-pre-populate-only` out to get the sidecar as well, which renews the file. An init container of your own works in the same way: give it and the controller one `emptyDir` volume (`medium: Memory`), let it write `config.json` there, and point `WATCHTOWER_AUTH_FILE` to it. The file must be readable for user 65532 and at most 4 MiB. The controller only reads it: it has no connection to Vault itself.
+
+Your nodes need their own way to pull these images, as before: the pull secrets of the pods, or a login on the nodes.
 
 ## Token services on another host
 
@@ -65,7 +97,9 @@ kubectl set env deployment/watchtower-k8s -n watchtower-k8s \
   WATCHTOWER_REGISTRY_ENDPOINTS=localhost:32000=http://registry.container-registry.svc:5000
 ```
 
-An endpoint may be `http` or `https` and may have any address, except that of the API server. Credentials are never sent to an endpoint. The same setting points the controller to a mirror or a pull-through registry that your nodes use, for example `docker.io=https://mirror.example.com`.
+An endpoint may be `http` or `https` and may have any address, except that of the API server. Credentials are never sent to an endpoint.
+
+The same setting points the controller to a mirror or a pull-through registry that your nodes use, for example `docker.io=https://mirror.example.com`. Do that when the mirror can be behind the registry: the controller then sees a tag as your nodes do. Otherwise a node can get an older image for a tag than the one that the controller asked for. An app with `IfNotPresent` is then not restarted, and is reported with the code `NodeTag` until a later try works or the tag changes.
 
 ## What is never done with credentials
 
@@ -76,5 +110,5 @@ They are never sent to another registry than the one they are for, never over pl
 Docker Hub limits pulls. In December 2026 its documentation says 100 per 6 hours for each address without an account and 200 with a free account.
 
 - The check of a tag is a HEAD request, which does not count.
-- Reading the content of an image (a GET of its manifest) counts as a pull. The controller does that once per new digest, once for each older digest that it finds in the pods, once per platform for an image that was loaded on a node by hand, and sometimes to verify an update.
+- Reading the content of an image (a GET of its manifest) counts as a pull. The controller does that once per new digest, once for each older digest that it finds in the pods, once per platform for an image that was loaded on a node by hand, and sometimes to check what a node pulled for a tag or to verify an update.
 - It stops these requests when half of the pulls are used, so that the other half is left for your nodes. The first run on a cluster with many Docker Hub images can therefore need more than one round.

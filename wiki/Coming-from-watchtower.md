@@ -14,7 +14,7 @@ Compared with the maintained watchtower, [nicholas-fedor/watchtower v1.25.1](htt
 | `--monitor-only` still pulls the image | `--monitor-only` only asks the registry |
 | `--label-take-precedence` | Left out: monitor-only is on when either side says so |
 | `--no-pull` | Left out: the registry decides what is new |
-| Images with a digest are skipped silently | Held as `DigestPinned`, except for a digest that the controller wrote itself |
+| Images with a digest are skipped silently | Left alone as `DigestPinned` until you take the digest out: a digest that you type is yours. The controller writes none itself, so the image field keeps your tag; only a [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) that goes back after a failed update gets one. |
 | `--cooldown-delay`: off by default, counts from the build time written in the image | `--cooldown`: 24 hours by default, counts from when the controller first saw the content |
 | Settings for the platform used by the cooldown | `--platforms`; every comparison is per platform |
 | `--rolling-restart` | Not needed: the update strategy, readiness probes and `minReadySeconds` of the app do this |
@@ -26,7 +26,7 @@ Compared with the maintained watchtower, [nicholas-fedor/watchtower v1.25.1](htt
 | Lifecycle hooks | Left out: they would need the right to run commands in your pods. Use init containers and the hooks of the pod. |
 | `copy-file` label | Not needed: use a ConfigMap, Secret or volume |
 | Compose jobs are not touched | Jobs and CronJobs are not followed; with the pull policy `Always` each run pulls the tag anyway |
-| Updates itself | Never: apply the manifest of the next release |
+| Updates itself | Only when you ask for it. The manifest of a release names one version by its digest, so a standard install never changes by itself. With a moving tag such as `latest` in its own Deployment it follows its own image like any other app: see [Install](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#update-watchtower-k8s-itself) for the price. |
 | Builds images from Git | Left out: use a CI system |
 | Changelog links | Left out: `UpdateAvailable` has the old and new digest |
 | `REPO_USER` and `REPO_PASS` for every registry | Left out on purpose: credentials belong to one registry |

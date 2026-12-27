@@ -262,3 +262,29 @@ jobs:
             copied="$(docker buildx imagetools inspect "$HUB:$tag" --format '{{json .Manifest}}' | jq -er .digest)"
             [ "$copied" = "$DIGEST" ]
           done
+
+  hub-manifests:
+    name: Manifests that name the Docker Hub image
+    needs: [version, publish, docker-hub]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: The image on Docker Hub can be pulled without a login
+        run: docker buildx imagetools inspect "$HUB:$VERSION@$DIGEST" > /dev/null
+      - name: Copy the release manifests with the image of Docker Hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for name in install install-namespaced; do
+            gh release download "v$VERSION" --pattern "$name.yaml"
+            sed "s#image: $IMAGE:$VERSION@$DIGEST\$#image: $HUB:$VERSION@$DIGEST#" "$name.yaml" > "$name-dockerhub.yaml"
+            [ "$(diff "$name.yaml" "$name-dockerhub.yaml" | grep -c '^>' || true)" = 1 ]
+            grep -q "image: $HUB:$VERSION@$DIGEST\$" "$name-dockerhub.yaml"
+          done
+          gh release upload "v$VERSION" install-dockerhub.yaml install-namespaced-dockerhub.yaml --clobber

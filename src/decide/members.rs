@@ -1,7 +1,7 @@
 use super::codes::ROLLED_BACK;
-use super::entries::{adopt, good, marked, repair, target};
+use super::entries::{adopt, good, marked, repair};
 use super::pods::{loaded, running, waits};
-use super::{Field, Member, Past, Run};
+use super::{Field, Member, NIGHT, Past, Run, WEEK};
 use crate::kube::Container;
 use crate::reference::{self, Reference};
 use crate::registry::sha256;
@@ -18,11 +18,21 @@ pub(super) fn read(container: &Container) -> Option<(Reference, String)> {
 }
 
 pub(super) fn restarts(container: &Container) -> bool {
-    container.always() && read(container).is_some_and(|(_, written)| written.is_empty())
+    !container.never() && read(container).is_some_and(|(_, written)| written.is_empty())
+}
+
+pub(super) fn cached(container: &Container) -> bool {
+    restarts(container) && !container.always()
 }
 
 pub(super) fn short(container: &Container, reference: &Reference) -> bool {
     reference.host == "docker.io" && !HUB.iter().any(|host| container.image.starts_with(host))
+}
+
+pub(super) fn eligible(entry: &Entry, cooldown: u64) -> u64 {
+    let first = if entry.first == 0 { entry.since } else { entry.first };
+    let bound = first.saturating_add(cooldown.saturating_mul(COOLDOWNS));
+    entry.since.saturating_add(cooldown).min(bound)
 }
 
 impl Member<'_> {
@@ -64,64 +74,55 @@ impl<'a> Run<'a> {
     }
 
     pub(super) fn eligible(&self, entry: &Entry) -> u64 {
-        let first = if entry.first == 0 { entry.since } else { entry.first };
-        let bound = first.saturating_add(self.cooldown.saturating_mul(COOLDOWNS));
-        entry.since.saturating_add(self.cooldown).min(bound)
+        eligible(entry, self.cooldown)
+    }
+
+    pub(super) fn again(&self, name: &str, entry: &Entry) -> u64 {
+        let slow = self.selected.get(name).is_some_and(|container| !container.always());
+        let (failed, due) = if self.repairs.contains(name) {
+            (entry.repair_failed_at, entry.applied_at)
+        } else {
+            (entry.failed_at, self.eligible(entry))
+        };
+        let old = self.input.now >= due.saturating_add(WEEK);
+        failed.saturating_add(if slow && old { WEEK } else { NIGHT })
     }
 
     pub(super) fn ours(&self, container: &Container, written: &str, entry: Option<&Entry>) -> bool {
         let recorded = self.records.get(&container.name).is_some_and(|digest| digest == written);
         entry.map_or(recorded, |entry| {
-            [&entry.pin, &entry.previous].into_iter().any(|digest| digest == written)
-                || recorded && (!container.always() || !entry.pin.is_empty())
+            let legacy = !container.always() || !entry.pin.is_empty();
+            entry.pin == written || recorded && legacy && written != entry.applied
         })
     }
 
     pub(super) fn field(&self, member: &Member) -> Field {
-        let Member { container, written, entry, .. } = member;
-        let free = entry.pin.is_empty() || container.always();
-        let foreign = self.records.get(&container.name) != Some(&entry.pin);
-        if *written == entry.pin || written.is_empty() && free {
-            Field::Kept
-        } else if !written.is_empty() || foreign || entry.verdict != Verdict::Good {
-            Field::Undone
-        } else {
-            Field::Reverted
-        }
-    }
-
-    pub(super) fn undone(&self, container: &Container, entry: Entry) -> Entry {
-        let wrote = |past: &Past| past.pinned && past.same(&entry.applied, &self.relevant(&entry.content));
-        let loose = !container.always() && entry.pin.is_empty() && !entry.applied.is_empty();
-        if loose && self.last(&container.name, &entry.image).is_some_and(wrote) {
-            return Entry { pin: entry.applied.clone(), verdict: Verdict::Undone, ..entry };
-        }
-        entry
+        if member.written.is_empty() || member.written == member.entry.pin { Field::Kept } else { Field::Undone }
     }
 
     pub(super) fn delivered(&self, member: Member, status: Status) -> Entry {
         let Member { container, written, entry, .. } = &member;
         let (now, field, repairs) = (self.input.now, self.field(&member), repair(entry));
-        let pin = if member.restarts() { String::new() } else { target(entry).0.clone() };
-        let healed_at = if field == Field::Reverted { now } else { entry.healed_at };
+        let stray = repairs && status == Status::Rolling && written.is_empty() && entry.pin.is_empty();
+        let healed_at = if stray { now } else { 0 };
         let previous = match field {
             _ if repairs => entry.previous.clone(),
-            Field::Undone if written.is_empty() => entry.previous.clone(),
             Field::Kept if written.is_empty() || entry.verdict != Verdict::Good => good(container, entry),
-            Field::Reverted => good(container, entry),
             _ => written.clone(),
         };
+        let recorded = self.records.get(&container.name).is_some_and(|digest| digest == written);
+        let pin = if status == Status::Current && !recorded { written.clone() } else { String::new() };
         let entry = Entry { pin, healed_at, previous, ..adopt(entry.clone(), now, status) };
-        let member = Member { entry, ..member };
-        if status == Status::Current && (repairs || self.field(&member) != Field::Kept) {
-            return Entry { verdict: Verdict::Undone, ..marked(member.entry, status, ROLLED_BACK) };
+        if status == Status::Current {
+            return Entry { verdict: Verdict::Undone, ..marked(entry, status, ROLLED_BACK) };
         }
-        member.entry
+        entry
     }
 
     pub(super) fn withdrawn(&self, member: Member) -> Entry {
-        if member.restarts() {
-            return marked(member.entry, Status::Held, ROLLED_BACK);
+        if member.written.is_empty() {
+            let verdict = if repair(&member.entry) { Verdict::Undone } else { member.entry.verdict };
+            return Entry { verdict, ..marked(member.entry, Status::Held, ROLLED_BACK) };
         }
         self.delivered(member, Status::Current)
     }
@@ -146,7 +147,8 @@ impl<'a> Run<'a> {
             (&entry.candidate, &entry.candidate_content, old)
         };
         let ids = self.ids(&loaded(pods, name), reference, digest, content).and_then(Result::ok).unwrap_or_default();
-        let (seen, wanted) = (running(pods, name, &reference.name(), &ids), self.relevant(content));
+        let seen = running(pods, name, &reference.name(), &ids);
+        let wanted = self.named(content);
         let mut current = |found: &String| {
             found == digest
                 || applied && *found == entry.pin

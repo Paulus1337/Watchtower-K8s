@@ -1,28 +1,23 @@
 use super::codes::{ALREADY_CURRENT, some};
-use super::entries::{adopt, bare, close, former, postpone, repair, target, turn};
-use super::members::{read, restarts};
+use super::entries::{adopt, bare, close, former, postpone, repair, target, turn, unserved};
+use super::members::{cached, read, restarts};
 use super::pods::{asked, free, full, own, tried};
+use super::stage::{Phase, Want, ephemeral};
 use super::{Member, PULLING, Run, STEADY};
 use crate::kube::{Container, Pod};
 use crate::reference::{self, Reference};
+use crate::report;
 use crate::rollout::{self, Pull, Roll};
 use crate::state::{Entry, Rollout, State, Status};
-use crate::{PULL, report};
 use std::collections::{BTreeMap, BTreeSet};
 
 const GUARDED: usize = 8;
-const SHORT: std::ops::Range<usize> = 7..19;
 
-struct Want<'a> {
-    name: String,
-    container: &'a Container,
-    reference: Reference,
-    digest: String,
-    content: Vec<String>,
-}
-
-fn ephemeral(digest: &str) -> String {
-    format!("{PULL}{}", digest.get(SHORT).unwrap_or_default())
+pub(super) fn ongoing(pods: &str) -> String {
+    format!(
+        "the pull of the tag in {pods} is not done and goes on, it brings what the tag names then: delete those pods \
+         to end it, nothing was restarted"
+    )
 }
 
 pub(super) fn pairs<'a>(items: impl IntoIterator<Item = (&'a String, &'a String)>) -> String {
@@ -32,12 +27,13 @@ pub(super) fn pairs<'a>(items: impl IntoIterator<Item = (&'a String, &'a String)
 impl<'a> Run<'a> {
     pub(super) fn pull(&mut self, state: &mut State, current: &Rollout, fresh: bool) -> bool {
         let (input, w, now) = (self.input, self.input.workload, self.input.now);
-        let (waited, limit) = (now.abs_diff(current.started), input.settings.rollout_timeout.max(PULLING));
+        let (waited, limit) = (now.abs_diff(current.started), self.patience(state));
         let (late, observed) = (waited > limit, w.observed >= w.generation);
         if observed {
             state.rollout = Some(Rollout { revision: w.history, ..current.clone() });
         }
-        if !late && (!observed || self.busy && !current.failed) {
+        let stalled = !observed || self.busy && !current.failed;
+        if !late && stalled {
             return true;
         }
         let Some(pods) = self.pods() else {
@@ -47,6 +43,9 @@ impl<'a> Run<'a> {
         if members.is_empty() {
             state.rollout = former(w, current);
             return false;
+        }
+        if members.values().any(|member| !member.container.always()) {
+            return self.staged(state, current, members, &Phase { fresh, late, stalled, waited, limit });
         }
         let (ready, down) = (pods.iter().any(|pod| pod.ready), self.down());
         let needed = self.needed(state, &members, down);
@@ -58,7 +57,7 @@ impl<'a> Run<'a> {
         guarded.truncate(GUARDED);
         let missing = self.missing(&guarded, &needed);
         if late {
-            return self.unpulled(state, current, &members, &missing);
+            return self.unpulled(state, current, &members, &missing, None);
         }
         let early = |member: &Member| !repair(&member.entry) && now < self.eligible(&member.entry);
         if !fresh && ready && members.values().any(early) {
@@ -86,34 +85,36 @@ impl<'a> Run<'a> {
             .partition(|(_, member)| if repair(&member.entry) { self.kept(member) } else { self.runs(member) });
         for (name, member) in running {
             self.code(ALREADY_CURRENT, &name);
-            let now = self.input.now;
+            let (now, pin) = (self.input.now, member.written.clone());
             let repairs = repair(&member.entry);
             let entry = if repairs { adopt(member.entry, now, Status::Current) } else { member.arrived(now) };
-            state.containers.insert(name, entry);
+            state.containers.insert(name, Entry { pin, ..entry });
         }
         let left = |name: &String, entry: &Entry| entry.status == Status::Pulling && !members.contains_key(name);
         turn(state, left, Status::Pending, "");
         members
     }
 
-    fn needed(&self, state: &State, members: &BTreeMap<String, Member>, down: bool) -> Vec<Want<'a>> {
+    pub(super) fn needed(&self, state: &State, members: &BTreeMap<String, Member>, down: bool) -> Vec<Want<'a>> {
         let want = |(name, container): (&&str, &&'a Container)| {
             let ((reference, written), none) = (read(container)?, Vec::new());
             let entry = state.containers.get(*name).filter(|entry| entry.image == reference.tagged());
+            let asks = container.always() && written.is_empty();
             let (digest, content) = match (members.get(*name), entry) {
                 (Some(member), _) => target(&member.entry),
-                (None, Some(entry)) if restarts(container) && down && !entry.candidate.is_empty() => target(entry),
-                (None, Some(entry)) if restarts(container) && !bare(entry) => (&entry.applied, &entry.content),
+                (None, Some(entry)) if asks && down && !entry.candidate.is_empty() => target(entry),
+                (None, Some(entry)) if asks && !bare(entry) => (&entry.applied, &entry.content),
                 (None, Some(entry)) if written == entry.applied || written == entry.pin => (&written, &entry.content),
                 _ => (&written, &none),
             };
-            let (name, digest, content) = (name.to_string(), digest.clone(), content.clone());
-            reference::is_digest(&digest).then_some(Want { name, container, reference, digest, content })
+            let (tag, name) = (members.contains_key(*name) && !container.always(), name.to_string());
+            let (digest, content) = (digest.clone(), content.clone());
+            reference::is_digest(&digest).then_some(Want { name, container, reference, digest, content, tag })
         };
         self.selected.iter().filter_map(want).collect()
     }
 
-    fn lacks(&self, pod: &Pod, want: &Want) -> bool {
+    pub(super) fn lacks(&self, pod: &Pod, want: &Want) -> bool {
         let wanted = self.relevant(&want.content);
         let there = |found: &String| *found == want.digest || wanted.contains(found);
         !own(std::slice::from_ref(pod), &want.name, &want.reference.name()).iter().any(there)
@@ -131,21 +132,24 @@ impl<'a> Run<'a> {
             let (reference, written) = read(container)?;
             let fixed = container.always() && !written.is_empty();
             let ours = fixed && self.ours(container, &written, state.containers.get(*name));
-            let digest = members.get(*name).map_or(&written, |member| target(&member.entry).0);
-            let exact = ours && reference::is_digest(digest);
-            exact.then(|| (name.to_string(), Reference { tag: digest.clone(), ..reference }))
+            let exact = ours && !members.contains_key(*name) && reference::is_digest(&written);
+            exact.then(|| (name.to_string(), Reference { tag: written, ..reference }))
         };
         self.selected.iter().filter_map(exact).collect()
     }
 
     fn missing<'p>(&self, pods: &[&'p Pod], needed: &[Want]) -> Vec<(&'p Pod, Pull)> {
-        let image = |want: &Want| (ephemeral(&want.digest), reference::pinned(&want.container.image, &want.digest));
+        let image = |want: &Want| {
+            let image = reference::pinned(&want.container.image, &want.digest);
+            (ephemeral(&want.digest), (image, want.digest.clone()))
+        };
         let mut missing = Vec::new();
         for pod in pods {
-            let pulls: BTreeMap<String, String> =
+            let pulls: BTreeMap<String, (String, String)> =
                 needed.iter().filter(|want| self.lacks(pod, want)).map(image).collect();
             let open = pulls.into_iter().filter(|(name, _)| asked(pod, name) != Some(true));
-            missing.extend(open.map(|(name, image)| (*pod, Pull { pod: pod.name.clone(), name, image })));
+            let pull = |(name, (image, digest))| Pull { pod: pod.name.clone(), name, image, digest };
+            missing.extend(open.map(|found| (*pod, pull(found))));
         }
         missing
     }
@@ -162,82 +166,104 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn unpulled(
+    pub(super) fn unpulled(
         &mut self,
         state: &mut State,
         current: &Rollout,
         members: &BTreeMap<String, Member>,
         missing: &[(&Pod, Pull)],
+        tags: Option<&str>,
     ) -> bool {
-        let followed = self.input.since <= current.started;
+        let followed = tags.is_some() || self.input.since <= current.started;
         let hit = |(pod, pull): &&(&Pod, Pull)| followed && tried(pod, &pull.name);
         let hits: Vec<_> = missing.iter().filter(hit).collect();
         let failed: BTreeSet<&String> = hits.iter().map(|(_, pull)| &pull.name).collect();
         let targets: BTreeSet<String> = members.values().map(|member| ephemeral(target(&member.entry).0)).collect();
-        let other = failed.iter().any(|name| !targets.contains(*name));
+        let other = tags.is_some() || failed.iter().any(|name| !targets.contains(*name));
         let again = postpone(state, self.input.now, |entry| other || failed.contains(&ephemeral(target(entry).0)));
         state.rollout = former(self.input.workload, current);
-        if hits.is_empty() {
-            return false;
-        }
-        let hint = if hits.iter().any(|(pod, pull)| full(pod, &pull.name)) {
-            ", a pod that holds 3 unfinished pulls takes no more: delete it to try again"
-        } else {
-            ""
-        };
         let pods = some(hits.iter().map(|(_, pull)| &pull.pod).collect::<BTreeSet<_>>().into_iter());
-        let text = format!("the image could not be pulled for {pods}, nothing was restarted{hint}");
+        let text = match tags {
+            None if hits.is_empty() => return false,
+            Some(text) if hits.is_empty() => text.to_string(),
+            _ if hits.iter().any(|(pod, pull)| full(pod, &pull.name)) => format!(
+                "the image could not be pulled for {pods}, nothing was restarted, a pod that holds 3 unfinished pulls \
+                 takes no more: delete it to try again"
+            ),
+            Some(_) => ongoing(&pods),
+            None => format!("the image could not be pulled for {pods}, nothing was restarted"),
+        };
         self.say(if again { report::NOTE } else { report::UPDATE_FAILED }, text);
         true
     }
 
-    fn confirm(&mut self, state: &mut State, current: &Rollout, members: BTreeMap<String, Member>, down: bool) -> bool {
-        let others = self.members(state, &|entry| entry.status != Status::Pulling && !entry.applied.is_empty());
+    pub(super) fn confirm(
+        &mut self,
+        state: &mut State,
+        current: &Rollout,
+        members: BTreeMap<String, Member<'a>>,
+        down: bool,
+    ) -> bool {
+        match self.clear(state, &members, down) {
+            Some(true) => self.roll(state, current, members),
+            Some(false) => {
+                close(self.input.workload, state, current);
+                return false;
+            }
+            None => {}
+        }
+        true
+    }
+
+    pub(super) fn clear(&mut self, state: &State, members: &BTreeMap<String, Member<'a>>, down: bool) -> Option<bool> {
+        let beside = |entry: &Entry| entry.status != Status::Pulling && !entry.applied.is_empty() && !unserved(entry);
+        let others = self.members(state, &beside);
         let new = |container: &&Container| {
             let image = read(container).map(|(reference, _)| reference.tagged());
-            restarts(container) && state.containers.get(&container.name).map(|entry| entry.image.clone()) != image
+            let other = state.containers.get(&container.name).map(|entry| Some(&entry.image) != image.as_ref());
+            restarts(container) && other.unwrap_or(container.always())
         };
         let (mut moved, mut unsure) = (!down && self.selected.values().any(new), false);
-        for (name, reference) in self.fixed(state, &members) {
+        for (name, reference) in self.fixed(state, members) {
             unsure |= self.tag(&reference, &name).is_none();
         }
-        for (name, member) in members.iter().chain(&others).filter(|(_, member)| member.restarts()) {
+        let asked = |(_, member): &(&String, &Member)| member.restarts() || member.entry.status == Status::Pulling;
+        for (name, member) in members.iter().chain(&others).filter(asked) {
             let entry = &member.entry;
+            let lax = beside(entry) && cached(member.container);
             match self.tag(&member.reference, name) {
                 Some(tag) if entry.status == Status::Pulling => moved |= tag != *target(entry).0,
                 Some(tag) if tag == entry.applied => moved |= down && !entry.candidate.is_empty(),
                 Some(tag) if tag == entry.candidate => moved |= !down,
                 Some(tag) if self.known(&member.reference, &tag, name).is_some() => moved = true,
+                Some(tag) if lax && matches!(self.answered(&member.reference, &tag), Some(Err(_))) => {}
+                None if lax && self.refused(&member.reference) => {}
                 _ => unsure = true,
             }
         }
         if moved {
-            close(self.input.workload, state, current);
-            return false;
+            return Some(false);
         }
-        if !unsure && self.out.needs.is_empty() {
-            self.roll(state, current, members);
-        }
-        true
+        (!unsure && self.out.needs.is_empty()).then_some(true)
     }
 
-    fn roll(&mut self, state: &mut State, current: &Rollout, members: BTreeMap<String, Member>) {
+    pub(super) fn roll(&mut self, state: &mut State, current: &Rollout, members: BTreeMap<String, Member>) {
         let (w, now) = (self.input.workload, self.input.now);
-        let (mut images, mut roll) = (self.records.clone(), Roll { mark: rollout::mark(w, now), ..Roll::default() });
+        let mending = members.values().all(|member| repair(&member.entry));
+        let mut roll = Roll { mark: rollout::mark(w, now), ..Roll::default() };
         for (name, member) in members {
             let digest = target(&member.entry).0.clone();
-            let pinned = (name.clone(), reference::pinned(&member.container.image, &digest));
+            let plain = (name.clone(), reference::plain(&member.container.image).to_string());
+            roll.pins.extend((!member.written.is_empty()).then_some(plain));
             let entry = self.delivered(member, Status::Rolling);
-            roll.pins.extend((!entry.pin.is_empty()).then_some(pinned));
-            images.insert(name.clone(), digest.clone());
             roll.rolled.push((name.clone(), digest));
             state.containers.insert(name, entry);
         }
-        roll.images = pairs(&images);
         let (mark, want) = (roll.mark.clone(), if current.failed { current.want } else { rollout::up(w) });
         let failed_since = current.failed_since;
         state.rollout = Some(Rollout { started: now, mark, failed_since, want, ..Rollout::default() });
-        self.say(report::UPDATING, pairs(roll.rolled.iter().map(|(name, digest)| (name, digest))));
+        let text = pairs(roll.rolled.iter().map(|(name, digest)| (name, digest)));
+        self.say(report::UPDATING, if mending { format!("repair: {text}") } else { text });
         self.out.roll = Some(roll);
     }
 }

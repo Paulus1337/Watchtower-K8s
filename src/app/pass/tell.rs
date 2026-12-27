@@ -26,8 +26,9 @@ fn post(transport: &dyn Transport, url: &str, kind: &str, body: Vec<u8>) -> Resu
 
 impl Pass<'_, '_> {
     pub(super) fn tell(&mut self, roll: Option<Roll>, reports: Vec<Report>) {
-        self.told.started += u64::from(roll.is_some());
-        self.memory.rolled += roll.map_or(0, |roll| roll.rolled.len() as u64);
+        let rolled = roll.map_or(0, |roll| roll.rolled.len() as u64);
+        self.told.started += u64::from(rolled > 0);
+        self.memory.rolled += rolled;
         reports.into_iter().for_each(|report| self.emit(report));
     }
 

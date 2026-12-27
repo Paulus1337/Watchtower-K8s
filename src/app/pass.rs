@@ -1,11 +1,15 @@
 mod commit;
+mod group;
 mod tell;
 mod visit;
 
 use super::clients::read;
+use super::health::Net;
 use super::log::{Level, Log, cause};
 use super::{TRACK, lock};
+use crate::GROUP;
 use crate::config::{Config, SYSTEM};
+use crate::decide::group::Place;
 use crate::decide::{self, Last, Settings};
 use crate::http::Transport;
 use crate::keyring::Keyring;
@@ -46,8 +50,14 @@ pub struct Unsure {
     pub reports: Vec<Report>,
 }
 
+pub struct Team {
+    pub members: Vec<Workload>,
+    pub open: bool,
+}
+
 #[derive(Default)]
 pub struct Memory {
+    pub key: Vec<u8>,
     pub homes: HashMap<String, String>,
     pub lost: Last,
     pub pasts: HashMap<String, usize>,
@@ -56,6 +66,7 @@ pub struct Memory {
     pub statuses: BTreeMap<String, Vec<Status>>,
     pub platforms: Vec<String>,
     pub open: BTreeMap<String, Open>,
+    pub teams: BTreeMap<Place, Team>,
     pub unsure: HashMap<String, Unsure>,
     pub waiting: Vec<(Workload, u64)>,
     pub halted: BTreeMap<String, String>,
@@ -70,7 +81,7 @@ pub struct Memory {
 
 impl Memory {
     pub fn busy(&self) -> bool {
-        !self.open.is_empty() || !self.waiting.is_empty()
+        !self.open.is_empty() || !self.waiting.is_empty() || self.teams.values().any(|team| team.open)
     }
 
     fn learn(&mut self, workload: &Workload, before: &BTreeMap<String, String>, state: &State) {
@@ -119,6 +130,13 @@ impl Memory {
         self.missed.clear();
         self.platforms.clone_from(platforms);
         (self.rolled, self.partial) = (0, !closed.is_empty());
+        let mut teams: BTreeMap<Place, Team> = BTreeMap::new();
+        for (place, member) in found.teams.values() {
+            let open = self.teams.get(place).is_some_and(|team| team.open);
+            let team = teams.entry(place.clone()).or_insert_with(|| Team { members: Vec::new(), open });
+            team.members.push(member.clone());
+        }
+        self.teams = teams;
     }
 }
 
@@ -130,6 +148,7 @@ pub struct Sink<'a> {
     pub stop: &'a mut dyn FnMut() -> bool,
     pub wall: &'a dyn Fn() -> u64,
     pub uptime: &'a dyn Fn() -> u64,
+    pub net: &'a dyn Net,
 }
 
 #[derive(Debug, PartialEq)]
@@ -146,6 +165,7 @@ struct Found {
     closed: Vec<String>,
     inhabited: BTreeSet<String>,
     halted: BTreeMap<String, String>,
+    teams: BTreeMap<String, (Place, Workload)>,
 }
 
 #[derive(Default)]
@@ -167,6 +187,7 @@ struct Pass<'a, 'r> {
     stop: &'a mut dyn FnMut() -> bool,
     wall: &'a dyn Fn() -> u64,
     uptime: &'a dyn Fn() -> u64,
+    net: &'a dyn Net,
     full: bool,
     stopped: bool,
     settings: Settings,
@@ -198,6 +219,7 @@ impl Pass<'_, '_> {
             return Err(End::Fatal);
         }
         let (halted, inhabited) = (RefCell::new(BTreeMap::new()), RefCell::new(BTreeSet::new()));
+        let teams = RefCell::new(BTreeMap::new());
         let wanted = |workload: &Workload| {
             inhabited.borrow_mut().insert(workload.namespace.clone());
             let excluded = config.namespaces.is_empty() && config.exclude_namespaces.contains(&workload.namespace);
@@ -206,6 +228,10 @@ impl Pass<'_, '_> {
             let mut marked = halted.borrow_mut();
             marked.remove(&workload.uid);
             marked.extend(halts.then(|| (workload.uid.clone(), workload.namespace.clone())));
+            let member = wanted && workload.annotations.contains_key(GROUP);
+            let mut teams = teams.borrow_mut();
+            teams.remove(&workload.uid);
+            teams.extend(member.then(|| (workload.uid.clone(), (decide::group::place(workload), workload.identity()))));
             wanted
         };
         let everywhere = [String::new()];
@@ -227,7 +253,9 @@ impl Pass<'_, '_> {
         let mut halted = halted.into_inner();
         let listed: HashSet<&String> = workloads.iter().map(|workload| &workload.uid).collect();
         halted.retain(|uid, _| listed.contains(uid));
-        Ok(Found { workloads, platforms, closed, inhabited: inhabited.into_inner(), halted })
+        let mut teams = teams.into_inner();
+        teams.retain(|uid, _| listed.contains(uid));
+        Ok(Found { workloads, platforms, closed, inhabited: inhabited.into_inner(), halted, teams })
     }
 
     fn gather(&mut self) -> Result<Vec<Workload>, End> {
@@ -253,7 +281,8 @@ impl Pass<'_, '_> {
     }
 
     fn work(&mut self, listed: Vec<Workload>) {
-        for workload in listed {
+        let grouped = self.teams();
+        for workload in listed.into_iter().filter(|workload| !grouped.contains(&workload.uid)) {
             if !self.step(&workload, false) && !self.spent(&workload.namespace) {
                 self.memory.queue(&workload, self.log.now);
             }
@@ -270,8 +299,7 @@ impl Pass<'_, '_> {
             self.log.say(Level::Warn, "run ends", &[("waiting", &waiting.to_string()), ("text", LATER)]);
             self.memory.waiting.clear();
         }
-        let taken = |memory: &Memory, now: u64| memory.open.values().filter(|open| now < open.turn).count();
-        while !self.stopped && taken(self.memory, (self.uptime)()) < most {
+        while !self.stopped && self.taken() < most {
             let share = |workload: &Workload| self.memory.shares.get(&workload.namespace).copied().unwrap_or_default();
             let order = |(_, (workload, ready)): &(usize, &(Workload, u64))| (share(workload), *ready);
             let free = |(_, (workload, _)): &(usize, &(Workload, u64))| !self.spent(&workload.namespace);
@@ -289,6 +317,12 @@ impl Pass<'_, '_> {
         if self.memory.waiting.is_empty() {
             self.memory.shares.clear();
         }
+    }
+
+    fn taken(&self) -> usize {
+        let now = (self.uptime)();
+        let single = self.memory.open.values().filter(|open| now < open.turn).count();
+        single + self.memory.teams.values().filter(|team| team.open).count()
     }
 
     fn spent(&self, namespace: &str) -> bool {
@@ -338,7 +372,7 @@ pub fn pass(
     sink: Sink,
     full: bool,
 ) -> End {
-    let Sink { out, webhook, metrics, health, stop, wall, uptime } = sink;
+    let Sink { out, webhook, metrics, health, stop, wall, uptime, net } = sink;
     let mut log = Log { out, least: Level::named(&config.log_level), now: wall() };
     let auth = auth(config, &mut log);
     let settings = Settings {
@@ -359,6 +393,7 @@ pub fn pass(
         stop,
         wall,
         uptime,
+        net,
         full,
         stopped: false,
         settings,

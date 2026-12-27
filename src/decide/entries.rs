@@ -1,5 +1,4 @@
-use super::NIGHT;
-use super::codes::{REPAIR, RETRY};
+use super::codes::{NODE_TAG, PULL_NEEDED, REPAIR, RETRY};
 use crate::RESTARTED_AT;
 use crate::kube::{Container, Workload};
 use crate::state::{self, Entry, Rollout, State, Status, Verdict};
@@ -12,16 +11,21 @@ pub(super) fn bare(entry: &Entry) -> bool {
     state::ids(&entry.content).contains(&entry.applied)
 }
 
-pub(super) fn retry(entry: &Entry) -> u64 {
-    entry.failed_at.saturating_add(NIGHT)
-}
-
 pub(super) fn settle(entry: Entry) -> Entry {
     Entry { candidate: String::new(), candidate_content: Vec::new(), since: 0, first: 0, failed_at: 0, ..entry }
 }
 
 pub(super) fn repair(entry: &Entry) -> bool {
     entry.status == Status::Pulling && entry.reason == REPAIR
+}
+
+pub(super) fn unserved(entry: &Entry) -> bool {
+    entry.status == Status::Held && entry.reason == PULL_NEEDED
+}
+
+pub(super) fn withheld(entry: &Entry) -> Option<&'static str> {
+    let held = |code: &&str| entry.status == Status::Held && entry.reason == **code;
+    [PULL_NEEDED, NODE_TAG].into_iter().find(held)
 }
 
 pub(super) fn target(entry: &Entry) -> (&String, &Vec<String>) {

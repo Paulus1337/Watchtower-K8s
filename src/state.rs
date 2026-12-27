@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const CONTAINERS: usize = 64;
 const CONFIG: &str = "config";
+const ALIAS: &str = "alias";
+const ALIASES: usize = 8;
+const CHECKS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Status {
@@ -64,6 +67,30 @@ impl Verdict {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Pull,
+    Tag,
+    Roll,
+    Back,
+}
+
+impl Phase {
+    pub const ALL: [Phase; 5] = [Phase::Idle, Phase::Pull, Phase::Tag, Phase::Roll, Phase::Back];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Phase::Idle => "",
+            Phase::Pull => "pull",
+            Phase::Tag => "tag",
+            Phase::Roll => "roll",
+            Phase::Back => "back",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rollout {
     pub started: u64,
@@ -101,10 +128,36 @@ pub struct Entry {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct Target {
+    pub digest: String,
+    pub content: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Group {
+    pub run: u64,
+    pub phase: Phase,
+    pub target: BTreeMap<String, Target>,
+    pub before: BTreeMap<String, String>,
+    pub moved: bool,
+    pub restarted: u64,
+    pub done: bool,
+    pub hold: Option<i64>,
+    pub base: Vec<String>,
+    pub failing: u64,
+    pub seen: u32,
+    pub refused: Vec<String>,
+    pub last: String,
+    pub last_run: u64,
+    pub said: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub warn: String,
     pub rollout: Option<Rollout>,
     pub containers: BTreeMap<String, Entry>,
+    pub group: Option<Group>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,35 +238,114 @@ fn entry(value: &Value) -> Option<Entry> {
     })
 }
 
-fn containers(value: &Value) -> Option<BTreeMap<String, Entry>> {
-    let named = |(name, value): (&String, &Value)| Some((config::label(name).then(|| name.clone())?, entry(value)?));
+fn keyed<T>(value: &Value, read: impl Fn(&Value) -> Option<T>) -> Option<BTreeMap<String, T>> {
+    let named = |(name, value): (&String, &Value)| Some((config::label(name).then(|| name.clone())?, read(value)?));
     value.as_object().filter(|entries| entries.len() <= CONTAINERS)?.iter().map(named).collect()
+}
+
+fn phase(value: &Value) -> Option<Phase> {
+    Phase::ALL.into_iter().find(|phase| value.as_str() == Some(phase.name()))
+}
+
+fn target(value: &Value) -> Option<Target> {
+    let object = value.as_object()?;
+    Some(Target { digest: get(object, "digest", digest)?, content: get(object, "content", content)? })
+}
+
+fn hold(value: &Value) -> Option<Option<i64>> {
+    count(value).map(Some)
+}
+
+fn checks(value: &Value) -> Option<Vec<String>> {
+    value.as_array().filter(|checks| checks.len() <= CHECKS)?.iter().map(string).collect()
+}
+
+fn steps(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|steps| u32::try_from(steps).ok())
+}
+
+fn refused(value: &Value) -> Option<Vec<String>> {
+    content(value).filter(|refused| refused.len() <= CONTAINERS)
+}
+
+fn group(value: &Value) -> Option<Option<Group>> {
+    let object = value.as_object()?;
+    Some(Some(Group {
+        run: get(object, "run", time)?,
+        phase: get(object, "phase", phase)?,
+        target: get(object, "target", |value| keyed(value, target))?,
+        before: get(object, "before", |value| keyed(value, digest))?,
+        moved: get(object, "moved", Value::as_bool)?,
+        restarted: get(object, "restarted", time)?,
+        done: get(object, "done", Value::as_bool)?,
+        hold: get(object, "hold", hold)?,
+        base: get(object, "base", checks)?,
+        failing: get(object, "failing", time)?,
+        seen: get(object, "seen", steps)?,
+        refused: get(object, "refused", refused)?,
+        last: get(object, "last", string)?,
+        last_run: get(object, "lastRun", time)?,
+        said: get(object, "said", string)?,
+    }))
 }
 
 fn state(object: &Object) -> Option<State> {
     Some(State {
         warn: get(object, "warn", string)?,
         rollout: get(object, "rollout", rollout)?,
-        containers: get(object, "c", containers)?,
+        containers: get(object, "c", |value| keyed(value, entry))?,
+        group: get(object, "g", group)?,
     })
 }
 
 pub fn decode(text: &str) -> Result<State, Invalid> {
     let value = json::parse(text.as_bytes(), json::NODES).unwrap_or_default();
     match value.get("v").and_then(Value::as_f64) {
-        Some(version) if version > 1.0 => Err(Invalid::Version),
-        Some(1.0) => value.as_object().and_then(state).ok_or(Invalid::Format),
+        Some(version) if version > 1.0 && version != 2.0 => Err(Invalid::Version),
+        Some(1.0 | 2.0) => value.as_object().and_then(state).ok_or(Invalid::Format),
         _ => Err(Invalid::Format),
     }
 }
 
-pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+pub(crate) fn filled<const N: usize>(fields: [(&str, Value); N]) -> impl Iterator<Item = (&str, Value)> {
     let empty = [Value::Null, json!(false), json!(""), json!(0), json!([]), json!({})];
-    fields.into_iter().filter(|(_, value)| !empty.contains(value)).collect()
+    fields.into_iter().filter(move |(_, value)| !empty.contains(value))
+}
+
+pub(crate) fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    filled(fields).collect()
 }
 
 fn stamp(seconds: u64) -> Value {
     Some(seconds).filter(|seconds| *seconds > 0).map(clock::format).into()
+}
+
+impl Group {
+    fn value(&self) -> Value {
+        let target = |target: &Target| {
+            object([("digest", target.digest.as_str().into()), ("content", target.content.as_slice().into())])
+        };
+        let targets: Value = self.target.iter().map(|(name, value)| (name.as_str(), target(value))).collect();
+        let before: Value = self.before.iter().map(|(name, digest)| (name.as_str(), digest.as_str())).collect();
+        let list = |items: &[String], limit: usize| items.iter().take(limit).cloned().collect::<Value>();
+        let fields = filled([
+            ("run", stamp(self.run)),
+            ("phase", self.phase.name().into()),
+            ("target", targets),
+            ("before", before),
+            ("moved", self.moved.into()),
+            ("restarted", stamp(self.restarted)),
+            ("done", self.done.into()),
+            ("base", list(&self.base, CHECKS)),
+            ("failing", stamp(self.failing)),
+            ("seen", self.seen.into()),
+            ("refused", list(&self.refused, CONTAINERS)),
+            ("last", self.last.as_str().into()),
+            ("lastRun", stamp(self.last_run)),
+            ("said", self.said.as_str().into()),
+        ]);
+        fields.chain(self.hold.map(|hold| ("hold", Value::from(hold)))).collect()
+    }
 }
 
 impl State {
@@ -249,8 +381,14 @@ impl State {
             ])
         };
         let entries: Value = self.containers.iter().map(|(name, value)| (name.as_str(), entry(value))).collect();
-        object([("v", json!(1)), ("warn", self.warn.as_str().into()), ("rollout", rollout.into()), ("c", entries)])
-            .to_string()
+        let group = self.group.as_ref().map(|group| ("g", group.value()));
+        let fields = filled([
+            ("v", json!(1 + u8::from(group.is_some()))),
+            ("warn", self.warn.as_str().into()),
+            ("rollout", rollout.into()),
+            ("c", entries),
+        ]);
+        fields.chain(group).collect::<Value>().to_string()
     }
 }
 
@@ -279,6 +417,24 @@ pub fn digests(content: &[String]) -> Vec<String> {
 
 pub fn ids(content: &[String]) -> Vec<String> {
     select(content, |platform| platform == CONFIG)
+}
+
+pub fn aliases(content: &[String]) -> Vec<String> {
+    let entries = content.iter().filter_map(|entry| entry.split_once('='));
+    entries.filter(|(platform, _)| *platform == ALIAS).map(|(_, digest)| digest.to_string()).collect()
+}
+
+pub fn alias(digest: &str) -> String {
+    format!("{ALIAS}={digest}")
+}
+
+pub fn aliased(content: Vec<String>, before: &Entry, tag: &str) -> Vec<String> {
+    let inside = digests(&content);
+    let old = [before.applied.clone()].into_iter().chain(aliases(&before.content));
+    let old: Vec<String> = old.filter(|digest| digest.as_str() != tag && !inside.contains(digest)).collect();
+    let first = old.last().filter(|_| old.len() >= ALIASES);
+    let kept: Vec<String> = old.iter().take(ALIASES - 1).chain(first).map(|digest| alias(digest)).collect();
+    content.into_iter().chain(kept).collect()
 }
 
 pub fn image(id: &str) -> String {

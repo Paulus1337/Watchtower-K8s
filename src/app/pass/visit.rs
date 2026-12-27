@@ -11,37 +11,48 @@ use std::collections::{BTreeSet, HashMap};
 const ROUNDS: u32 = 8;
 const SECRETS: usize = 16;
 
-struct Unit {
-    workload: Workload,
-    pods: Option<Vec<Pod>>,
+pub(super) struct Unit {
+    pub(super) workload: Workload,
+    pub(super) pods: Option<Vec<Pod>>,
     lookups: Lookups,
-    extra: Vec<String>,
+    pub(super) extra: Vec<String>,
     keyring: Option<Keyring>,
+    pub(super) grouped: bool,
 }
 
 impl Pass<'_, '_> {
     pub(super) fn visit(&mut self, known: &Workload, capacity: bool) -> bool {
+        match self.unit(known) {
+            Some(Some(mut unit)) => {
+                let out = self.rounds(&mut unit, capacity);
+                out.is_some_and(|out| self.commit(&unit.workload, out, capacity))
+            }
+            found => found.is_some(),
+        }
+    }
+
+    pub(super) fn unit(&mut self, known: &Workload) -> Option<Option<Unit>> {
         let mut workload = match self.api.get(known) {
             Ok(fresh) if fresh.uid == known.uid && decide::watched(&fresh, self.config.all) => fresh,
             Ok(_) | Err(Failure::Gone) => {
                 self.memory.open.remove(&known.uid);
                 self.memory.halted.remove(&known.uid);
                 self.memory.statuses.remove(&known.uid);
-                return true;
+                return Some(None);
             }
             Err(failure) => {
                 self.trouble("workload not read", known, &failure);
-                return false;
+                return None;
             }
         };
         self.resolve(&workload);
         let kept = self.memory.states.get(&workload.uid).map(|state| (STATE.to_string(), state.clone()));
         workload.annotations.extend(kept);
-        let mut unit = Unit { workload, pods: None, lookups: Lookups::default(), extra: Vec::new(), keyring: None };
-        self.rounds(&mut unit, capacity).is_some_and(|out| self.commit(&unit.workload, out, capacity))
+        let (lookups, extra) = (Lookups::default(), Vec::new());
+        Some(Some(Unit { workload, pods: None, lookups, extra, keyring: None, grouped: false }))
     }
 
-    fn rounds(&mut self, unit: &mut Unit, capacity: bool) -> Option<Output> {
+    pub(super) fn rounds(&mut self, unit: &mut Unit, capacity: bool) -> Option<Output> {
         let (uid, namespace) = (unit.workload.uid.clone(), unit.workload.namespace.clone());
         let halted = self.memory.halted.iter().any(|(other, place)| *other != uid && *place == namespace);
         let pull = self.config.pull_first && !self.memory.refusing.contains_key(&uid);
@@ -62,6 +73,7 @@ impl Pass<'_, '_> {
                 halted,
                 capacity,
                 pull,
+                grouped: unit.grouped,
                 settings: &self.settings,
             });
             left -= 1;
@@ -97,7 +109,7 @@ impl Pass<'_, '_> {
         Some(())
     }
 
-    fn pods(&mut self, unit: &mut Unit) -> Option<()> {
+    pub(super) fn pods(&mut self, unit: &mut Unit) -> Option<()> {
         if unit.pods.is_none() {
             let listed = self.api.pods(&unit.workload);
             unit.pods = listed.map_err(|failure| self.trouble("pods not listed", &unit.workload, &failure)).ok();

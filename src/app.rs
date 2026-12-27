@@ -1,4 +1,5 @@
 mod clients;
+mod health;
 mod log;
 mod pass;
 
@@ -11,6 +12,7 @@ use crate::server::{self, Health, lock};
 use crate::{NAME, VERSION, clock};
 use clients::{Dial, fault, hook, roots};
 use log::{Level, Log};
+use ring::rand::{SecureRandom, SystemRandom};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::low_level::pipe;
 use std::io::{self, Read, Write};
@@ -23,12 +25,15 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use clients::{receiver, registries, registry};
-pub use pass::{End, Memory, Open, Sink, pass, turn};
+pub use health::{Net, Real, units};
+pub use pass::{End, Memory, Open, Sink, Team, pass, turn};
 
 const ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const CLUSTER: &str = "KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT must hold the IP address or the DNS name \
                        and the port of the API server";
 const RESOLVE: &str = "KUBERNETES_SERVICE_HOST does not resolve";
+const RANDOM: &str = "random numbers: the system gives none";
+const KEY: usize = 32;
 const TRACK: u64 = 60;
 const RETRY: u64 = 60;
 
@@ -179,6 +184,7 @@ impl Process<'_> {
         let ca = roots(&place.account.join("ca.crt"), "ca.crt")?;
         let client = Client::new(&Options { ca, ..Options::default() })?;
         let blocked = place.addresses();
+        let net = Real { service: blocked.as_ref().ok().and_then(|found| found.first().copied()) };
         let transport = Dial(Mutex::new(blocked.clone().map(|_| client)));
         *lock(&dial.0) = blocked.and_then(|blocked| Client::new(&Options { blocked, ..self.options.clone() }));
         let cluster = Cluster::new(&transport, place.base(), place.account.join("token"), place.instance.clone());
@@ -190,7 +196,7 @@ impl Process<'_> {
         });
         let stop = &mut || signalled(signal, Duration::ZERO);
         let (metrics, health, wall, uptime) = (&*self.metrics, &*self.health, &seconds, &uptime);
-        let sink = Sink { out: &mut *log.out, webhook, metrics, health, stop, wall, uptime };
+        let sink = Sink { out: &mut *log.out, webhook, metrics, health, stop, wall, uptime, net: &net };
         let end = pass(&cluster, registry, config, &mut self.memory, sink, full);
         Ok(self.rest(&end, full.then(|| begun.elapsed()), signal))
     }
@@ -218,7 +224,23 @@ impl Process<'_> {
     }
 }
 
-fn operate(config: &Config, env: &[(String, String)], log: &mut Log, signal: &mut UnixStream) -> Result<u8, String> {
+type Random<'a> = &'a dyn Fn(&mut [u8]) -> bool;
+
+fn system(bytes: &mut [u8]) -> bool {
+    SystemRandom::new().fill(bytes).is_ok()
+}
+
+fn operate(
+    config: &Config,
+    env: &[(String, String)],
+    log: &mut Log,
+    random: Random,
+    signal: &mut UnixStream,
+) -> Result<u8, String> {
+    let mut key = vec![0; KEY];
+    if !random(&mut key) {
+        return Err(RANDOM.to_string());
+    }
     let place = Place::find(env).ok_or(CLUSTER)?;
     let ca = if config.ca_file.is_empty() { Vec::new() } else { roots(Path::new(&config.ca_file), "--ca-file")? };
     let options = registries(config, ca);
@@ -232,13 +254,17 @@ fn operate(config: &Config, env: &[(String, String)], log: &mut Log, signal: &mu
     let shown = settings.iter().map(|(name, value)| (*name, value.as_str()));
     let shown: Vec<(&str, &str)> = shown.filter(|(_, value)| !value.is_empty()).collect();
     log.put(Level::Info, &report::log(Level::Info.name(), "started", &shown, log.now));
-    let (memory, due, failures, jitter) = (Memory::default(), 0, 0, 0);
+    let (memory, due, failures, jitter) = (Memory { key, ..Memory::default() }, 0, 0, 0);
     let mut process = Process { config, place, options, health, metrics, memory, due, failures, jitter };
     let cycle = || process.cycle(&dial, &mut registry, log, signal);
     std::iter::repeat_with(cycle).find_map(Result::transpose).unwrap_or(Ok(0))
 }
 
 pub fn run(args: &[String], env: &[(String, String)], out: &mut dyn Write) -> u8 {
+    begin(args, env, out, &system)
+}
+
+pub fn begin(args: &[String], env: &[(String, String)], out: &mut dyn Write, random: Random) -> u8 {
     let mut log = Log { out, least: Level::Debug, now: seconds() };
     let config = match config::parse(args, env) {
         Ok(config) if config.version => {
@@ -261,7 +287,7 @@ pub fn run(args: &[String], env: &[(String, String)], out: &mut dyn Write) -> u8
         log.say(Level::Warn, "variables ignored", &[("names", &config.ignored.join(","))]);
     }
     let ready = signals().map_err(fault("signals"));
-    let code = ready.and_then(|mut signal| operate(&config, env, &mut log, &mut signal));
+    let code = ready.and_then(|mut signal| operate(&config, env, &mut log, random, &mut signal));
     code.unwrap_or_else(|text| {
         log.say(Level::Error, "stopped", &[("error", &text)]);
         1

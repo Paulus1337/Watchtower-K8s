@@ -70,10 +70,10 @@ kind: Deployment
 metadata:
   name: watchtower-k8s
   namespace: watchtower-k8s
+  annotations:
+    kubernetes.io/description: A release pins this image by digest. Without the digest the controller follows its own tag.
   labels:
     app.kubernetes.io/name: watchtower-k8s
-  annotations:
-    watchtower-k8s/enable: "false"
 spec:
   replicas: 1
   strategy:
@@ -109,7 +109,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: watchtower-k8s
-          image: ghcr.io/paulus1337/watchtower-k8s:0.2.0
+          image: ghcr.io/paulus1337/watchtower-k8s:0.3.0
           livenessProbe:
             exec:
               command: [/watchtower-k8s, --probe=live]

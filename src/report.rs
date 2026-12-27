@@ -10,6 +10,8 @@ pub const UPDATING: &str = "Updating";
 pub const UPDATED: &str = "Updated";
 pub const UPDATE_UNVERIFIED: &str = "UpdateUnverified";
 pub const UPDATE_FAILED: &str = "UpdateFailed";
+pub const UPDATE_ROLLED_BACK: &str = "UpdateRolledBack";
+pub const ROLLBACK_FAILED: &str = "RollbackFailed";
 pub const SKIPPED: &str = "Skipped";
 pub const NOTE: &str = "Note";
 
@@ -37,7 +39,7 @@ pub struct Report {
 
 impl Report {
     pub fn failure(&self) -> bool {
-        matches!(self.reason, UPDATE_UNVERIFIED | UPDATE_FAILED)
+        matches!(self.reason, UPDATE_UNVERIFIED | UPDATE_FAILED | UPDATE_ROLLED_BACK | ROLLBACK_FAILED)
     }
 
     pub fn warning(&self) -> bool {
@@ -55,7 +57,7 @@ impl Report {
     pub fn action(&self) -> &'static str {
         match self.reason {
             UPDATING => "Update",
-            UPDATED | UPDATE_UNVERIFIED | UPDATE_FAILED => "Track",
+            UPDATED | UPDATE_UNVERIFIED | UPDATE_FAILED | UPDATE_ROLLED_BACK | ROLLBACK_FAILED => "Track",
             _ => "Check",
         }
     }

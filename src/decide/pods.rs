@@ -22,6 +22,13 @@ pub(super) fn own(pods: &[Pod], container: &str, repository: &str) -> BTreeSet<S
     images(pods, container).flatten().filter(|(name, _)| name == repository).map(|(_, digest)| digest).collect()
 }
 
+pub(super) fn shown(pods: &[Pod], container: &str, repository: &str) -> Option<BTreeSet<String>> {
+    let scheduled = pods.iter().filter(|pod| !pod.unscheduled).count();
+    let own = |image: Option<(String, String)>| image.filter(|(name, _)| name == repository).map(|(_, digest)| digest);
+    let found: Vec<String> = images(pods, container).map(own).collect::<Option<_>>()?;
+    (scheduled > 0 && found.len() == scheduled).then(|| found.into_iter().collect())
+}
+
 pub(super) fn loaded(pods: &[Pod], container: &str) -> Vec<String> {
     images(pods, container).flatten().filter(|(name, _)| name.is_empty()).map(|(_, id)| id).collect()
 }
