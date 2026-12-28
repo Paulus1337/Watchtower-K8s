@@ -172,7 +172,8 @@ What was tested:
 - On 1.37 and 1.25, in the same way: all of them but those that need a newer Kubernetes, four on 1.37 and seven on 1.25.
 - On 1.36: the hard cases, on one real node with containerd 2.2.
 - On that real node as well: that a pull container moves the tag of the node, which every update with `IfNotPresent` relies on. Not on CRI-O or the Docker runtime.
-- Not tested: a real node with 1.38, and the versions in between. The source of the 1.38 kubelet was read, and no difference was found in what the controller relies on.
+- On 1.37 and 1.38: the hard cases too, each on one real node with containerd 2.3.
+- Not tested: a real node older than 1.36, and the versions from 1.26 to 1.35.
 
 From 1.38 on, an administrator can switch ephemeral containers off in the API server (`--disable-pod-subresources`). The pull before an update needs them. The controller then says `pull refused` for each app, at most once a day. Apps with `Always` are updated without that pull, and a [DNS server](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#dns-servers) is only reported. Apps with `IfNotPresent` are not updated (`PullNeeded`). With `--pull-first=false` it does not ask.
 
