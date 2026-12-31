@@ -22,7 +22,7 @@ rustls = { version = "=0.23.49", default-features = false, features = ["std", "t
 ring = "=0.17.14"
 webpki-root-certs = "=1.0.12"
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
-signal-hook = { version = "=0.4.6", default-features = false }
+signal-hook = { version = "=0.4.7", default-features = false }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
 
 [profile.release]
