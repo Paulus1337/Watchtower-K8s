@@ -17,7 +17,7 @@ name = "watchtower-k8s"
 path = "src/main.rs"
 
 [dependencies]
-ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider"] }
+ureq = { version = "=3.6.1", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "ring"] }
 ring = "=0.17.14"
 webpki-root-certs = "=1.0.12"
