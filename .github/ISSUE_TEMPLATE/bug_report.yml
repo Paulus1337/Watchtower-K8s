@@ -26,7 +26,7 @@ body:
     id: cluster
     attributes:
       label: Kubernetes version, distribution and container runtime
-      placeholder: "1.38, MicroK8s, containerd 2.2"
+      placeholder: "1.38, k3s, containerd 2.2"
     validations:
       required: true
   - type: textarea

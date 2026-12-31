@@ -19,10 +19,13 @@ metadata:
 rules:
   - apiGroups: [apps]
     resources: [deployments, statefulsets, daemonsets]
-    verbs: [get, list, patch]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get]
   - apiGroups: [""]
     resources: [pods]
-    verbs: [list]
+    verbs: [list, watch]
   - apiGroups: [""]
     resources: [pods/ephemeralcontainers]
     verbs: [patch]
@@ -60,6 +63,33 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: watchtower-k8s-nodes
+subjects:
+  - kind: ServiceAccount
+    name: watchtower-k8s
+    namespace: watchtower-k8s
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: watchtower-k8s-pull
+  namespace: watchtower-k8s
+rules:
+  - apiGroups: [apps]
+    resources: [daemonsets]
+    verbs: [create, delete, list]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: watchtower-k8s-pull
+  namespace: watchtower-k8s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: watchtower-k8s-pull
 subjects:
   - kind: ServiceAccount
     name: watchtower-k8s
@@ -109,7 +139,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: watchtower-k8s
-          image: ghcr.io/paulus1337/watchtower-k8s:0.3.0
+          image: ghcr.io/paulus1337/watchtower-k8s:0.4.0-dev.1
           livenessProbe:
             exec:
               command: [/watchtower-k8s, --probe=live]
@@ -122,13 +152,6 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 60
             timeoutSeconds: 10
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              cpu: 200m
-              memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -145,3 +168,70 @@ spec:
     matchLabels:
       app.kubernetes.io/name: watchtower-k8s
   policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: watchtower-k8s-pull
+  namespace: watchtower-k8s
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: watchtower-k8s-pull
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: watchtower-k8s
+  annotations:
+    kubernetes.io/description: >-
+      Lets the new pods of an app start exactly the image that Watchtower-K8s wrote down on it, on every node.
+      It needs Kubernetes 1.36 or newer. An older one refuses this object and its binding, and only these two.
+  labels:
+    app.kubernetes.io/name: watchtower-k8s
+    app.kubernetes.io/component: policy
+spec:
+  failurePolicy: Ignore
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  matchConditions:
+    - name: approved
+      expression: "'watchtower-k8s/approved' in object.metadata.?annotations.orValue({})"
+  variables:
+    - name: notes
+      expression: >-
+        object.metadata.annotations['watchtower-k8s/approved'].split(',').filter(n,
+        n.matches('@sha256:[0-9a-f]{64}$'))
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{spec: Object.spec{containers: object.spec.containers.filter(c,
+          c.imagePullPolicy == 'IfNotPresent' &&
+          variables.notes.exists(n, n.startsWith(c.name + '=' + c.image + '@sha256:'))).map(c,
+          Object.spec.containers{name: c.name, image: variables.notes.filter(n,
+          n.startsWith(c.name + '=' + c.image + '@sha256:'))[0].substring(size(c.name) + 1)})}}
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{spec: Object.spec{initContainers: object.spec.?initContainers.orValue([]).filter(c,
+          c.imagePullPolicy == 'IfNotPresent' &&
+          variables.notes.exists(n, n.startsWith(c.name + '=' + c.image + '@sha256:'))).map(c,
+          Object.spec.initContainers{name: c.name, image: variables.notes.filter(n,
+          n.startsWith(c.name + '=' + c.image + '@sha256:'))[0].substring(size(c.name) + 1)})}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: watchtower-k8s
+  labels:
+    app.kubernetes.io/name: watchtower-k8s
+    app.kubernetes.io/component: policy
+spec:
+  policyName: watchtower-k8s

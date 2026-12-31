@@ -24,11 +24,11 @@ One small container, written in Rust, with no database and no open port. Made fo
 kubectl apply -f https://github.com/Paulus1337/Watchtower-K8s/releases/latest/download/install.yaml
 ```
 
-That is all. Your Deployments and DaemonSets are followed now, and a new image is used 24 hours after it was first seen. You need Kubernetes 1.25 or newer (tested up to 1.38) and a Linux node with an amd64 or arm64 CPU.
+The stable install follows Deployments and DaemonSets after a 24-hour cooldown. It requires Kubernetes 1.25 or newer and Linux on amd64 or arm64. The [0.4 prerelease](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#try-a-prerelease) requires Kubernetes 1.32 or newer. [Upgrade permissions](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#update-watchtower-k8s-itself) before switching images. Deployment checks need `get` on `replicasets.apps`.
 
 The controller gets the right to change workloads in every namespace. Read first [which rights it needs, and how to give it less](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access), or give it [only the namespaces you choose](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#only-a-few-namespaces).
 
-See what it found, or leave an app alone, here the Deployment `web`:
+See what it found, or leave Deployment `web` alone:
 
 ```sh
 kubectl logs -n watchtower-k8s deployment/watchtower-k8s
@@ -36,24 +36,29 @@ kubectl annotate deployment web -n default watchtower-k8s/enable=false
 ```
 
 > [!IMPORTANT]
-> A database that runs as a Deployment is updated too. Within the first day, opt it out with `enable=false` as above, or make a backup: going back to the old image does not bring old data back.
+> A database that runs as a Deployment can update too. Back it up or opt it out before installing. Going back
+> to the old image does not bring old data back.
 
-## What it does
+## What 0.4 does
 
-- **Follows any tag**, with `imagePullPolicy: IfNotPresent` (on nodes with containerd) and with `Always`. The image field keeps your tag, also in the cluster: no digest is written, except on the way back of a group.
-- **Takes care**: it waits a day, pulls before it restarts anything, and updates one app at a time.
-- **Updates apps that belong together as one release**, such as the parts of a network plugin: in your order, and all of them back when the new release fails ([groups](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups)).
-- **Tells you** in Kubernetes Events, its log, metrics or a webhook. When an update fails, the message has the command that goes back.
-- **Only reports** new images of StatefulSets, and leaves the core apps in `kube-system` alone, unless you ask for more.
+- **Follows tags on containers and init containers** with `Always` or `IfNotPresent`. Ordinary updates keep your tag.
+  With `IfNotPresent`, use the admission policy on Kubernetes 1.36 or newer, or the containerd fallback.
+- **Waits a day by default**, pulls before restarting and starts one rollout at a time.
+- **Updates [groups](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) in your order** and can roll them back
+  together if the new release fails.
+- **Reports changes** through Kubernetes Events, logs, an optional webhook and optional OTLP logs, metrics and traces.
+- **Rolls back eligible Deployments and DaemonSets** automatically by default. A rollback can add a digest to the tag.
+- **Reports StatefulSet updates by default**. Updating a StatefulSet and recovering a failed update need separate
+  opt-ins. The controller skips `kube-system` by default.
 
 ## Documentation
 
-Everything else is in the [wiki](https://github.com/Paulus1337/Watchtower-K8s/wiki):
+The [wiki](https://github.com/Paulus1337/Watchtower-K8s/wiki):
 
-[Install, update, uninstall](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install) | [Minimal access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access) | [How it works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works) | [Why was my app not updated](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated) | [Settings](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings) | [Registries](https://github.com/Paulus1337/Watchtower-K8s/wiki/Registries) | [Notifications and metrics](https://github.com/Paulus1337/Watchtower-K8s/wiki/Notifications-and-metrics) | [kubectl apply, Helm, GitOps](https://github.com/Paulus1337/Watchtower-K8s/wiki/Helm-and-GitOps) | [Security and privacy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Security-and-privacy) | [Questions and limits](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits) | [Coming from watchtower](https://github.com/Paulus1337/Watchtower-K8s/wiki/Coming-from-watchtower)
+[Install, update, uninstall](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install) | [Environment variables](https://github.com/Paulus1337/Watchtower-K8s/wiki/Environment-variables) | [Minimal access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access) | [How it works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works) | [Why was my app not updated](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated) | [Settings](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings) | [Registries](https://github.com/Paulus1337/Watchtower-K8s/wiki/Registries) | [Notifications and metrics](https://github.com/Paulus1337/Watchtower-K8s/wiki/Notifications-and-metrics) | [kubectl apply, Helm, GitOps](https://github.com/Paulus1337/Watchtower-K8s/wiki/Helm-and-GitOps) | [Security and privacy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Security-and-privacy) | [Questions and limits](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits) | [Coming from watchtower](https://github.com/Paulus1337/Watchtower-K8s/wiki/Coming-from-watchtower)
 
 Report a vulnerability in private, as [SECURITY.md](SECURITY.md) describes.
 
 ---
 
-Unofficial hobby project under the [MIT license](LICENSE). It is not affiliated with [containrrr/watchtower](https://github.com/containrrr/watchtower), [nicholas-fedor/watchtower](https://github.com/nicholas-fedor/watchtower) or Kubernetes, which is a registered trademark of The Linux Foundation. Please use the [issue tracker](https://github.com/Paulus1337/Watchtower-K8s/issues) here and not theirs.
+Unofficial hobby project under the [MIT license](LICENSE). It is not affiliated with [containrrr/watchtower](https://github.com/containrrr/watchtower), [nicholas-fedor/watchtower](https://github.com/nicholas-fedor/watchtower) or Kubernetes, which is a registered trademark of The Linux Foundation. Thanks to both watchtower projects for the idea, and to the Kubernetes community. Please use the [issue tracker](https://github.com/Paulus1337/Watchtower-K8s/issues) here and not theirs.

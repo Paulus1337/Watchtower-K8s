@@ -36,24 +36,38 @@ jobs:
       - id: version
         name: The version of the crate is the one of the manifests
         run: |
-          version="$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' Cargo.toml)"
+          version="$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?)"$/\1/p' Cargo.toml)"
           for file in deploy/install.yaml deploy/install-namespaced.yaml; do
             grep -q "image: $IMAGE:$version\$" "$file"
           done
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - &unreleased
-        name: Main is at this commit and the version is newer than every release
+        id: unreleased
+        name: Main is at this commit and the version is newer than every release of its kind
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           [ "$GITHUB_REF" = refs/heads/main ]
           [ "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA" ]
-          tags="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v" --jq '.[].ref')"
-          last="$(sed -n 's#^refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' <<< "$tags" | sort -V | tail -n 1)"
-          [ "$last" != "$VERSION" ]
-          [ "$(printf '%s\n' "$last" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ]
+          refs="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v" --jq '.[].ref')"
+          released="$(sed -nE 's#^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+(-dev\.[0-9]+)?)$#\1#p' <<< "$refs")"
+          if grep -Fxq "$VERSION" <<< "$released"; then exit 1; fi
+          newest() { tr - '~' | sort -V | tail -n 1 | tr '~' -; }
+          last="$(printf '%s\n' "$released" "$VERSION" | newest)"
+          case "$VERSION" in
+            *-dev.*)
+              [ "$last" = "$VERSION" ]
+              tags=dev
+              ;;
+            *)
+              [ "$(printf '%s\n' "$released" "$VERSION" | grep -v dev | newest)" = "$VERSION" ]
+              tags="${VERSION%.*} latest"
+              if [ "$last" = "$VERSION" ]; then tags="$tags dev"; fi
+              ;;
+          esac
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.arch }})
@@ -79,10 +93,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - id: builder
+        name: Read the pinned BuildKit image
+        run: |
+          image="$(sed -n 's/^BUILDKIT=//p' .github/tools.env)"
+          [[ "$image" =~ ^moby/buildkit:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[a-f0-9]{64}$ ]]
+          echo "image=$image" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: >-
-            image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+            image=${{ steps.builder.outputs.image }}
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -126,6 +146,7 @@ jobs:
       attestations: write
     outputs:
       digest: ${{ steps.manifest.outputs.digest }}
+      tags: ${{ steps.unreleased.outputs.tags }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -187,11 +208,12 @@ jobs:
           sbom-path: sbom.cdx.json
           push-to-registry: true
           create-storage-record: false
-      - name: Move the tag of the minor version and the tag latest to the signed manifest
+      - name: Move the tags to the signed manifest
         env:
           DIGEST: ${{ steps.manifest.outputs.digest }}
+          TAGS: ${{ steps.unreleased.outputs.tags }}
         run: |
-          for tag in "${VERSION%.*}" latest; do
+          for tag in $TAGS; do
             docker buildx imagetools create --tag "$IMAGE:$tag" "$IMAGE@$DIGEST"
             moved="$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -er .digest)"
             [ "$moved" = "$DIGEST" ]
@@ -225,13 +247,23 @@ jobs:
           done
           manifest="https://github.com/$GH_REPO/releases/download/v$VERSION/install.yaml"
           change="kubectl set image -n watchtower-k8s deployment/watchtower-k8s watchtower-k8s=$IMAGE:$VERSION@$DIGEST"
-          printf '%s\n\n' "$(git log -1 --format=%b)" \
-            "Install, or update the cluster-wide install: \`kubectl apply -f $manifest\`" \
-            "Update the namespaced install, which \`install.yaml\` would make cluster-wide: \`$change\`" \
+          kind=()
+          about=()
+          if [[ $VERSION == *-dev.* ]]; then
+            kind=(--prerelease)
+            about=("A prerelease: the image tag \`dev\` names it, \`latest\` and the usual install link do not.")
+          fi
+          printf '%s\n\n' "${about[@]}" "$(git log -1 --format=%b)" \
+            "Deployment updates require \`get\` on \`replicasets.apps\` in each watched namespace. Update permissions before changing the image." \
+            "Cluster-wide install on Kubernetes 1.36 or newer: \`kubectl apply -f $manifest\`" \
+            "On Kubernetes 1.32 through 1.35, download \`install.yaml\` and omit the two admission policy objects before applying it." \
+            "Namespaced install: merge \`install-namespaced.yaml\` into your copy and update the application Role in each watched namespace. Applying \`install.yaml\` would grant cluster-wide access." \
+            "Once permissions are current, update just the namespaced controller image with \`$change\`." \
             "Image for linux/amd64 and linux/arm64: \`$IMAGE:$VERSION@$DIGEST\`" > notes.md
-          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" \
+          gh release create "v$VERSION" "${kind[@]}" --target "$GITHUB_SHA" --title "v$VERSION" \
             --notes-file notes.md --generate-notes \
-            deploy/install.yaml deploy/install-namespaced.yaml deploy/rbac-pull-secrets.yaml
+            deploy/install.yaml deploy/install-namespaced.yaml deploy/rbac-pull-secrets.yaml \
+            deploy/rbac-statefulset-recovery.yaml
 
   docker-hub:
     name: Copy to Docker Hub
@@ -244,20 +276,21 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       DIGEST: ${{ needs.publish.outputs.digest }}
+      TAGS: ${{ needs.publish.outputs.tags }}
     steps:
-      - name: No newer version is released
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+      - name: The tags still name this version
         run: |
-          [ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "v$VERSION" ]
+          for tag in "$VERSION" $TAGS; do
+            named="$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -er .digest)"
+            [ "$named" = "$DIGEST" ]
+          done
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: paulus1337
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Copy the signed image to Docker Hub
         run: |
-          for tag in "$VERSION" "${VERSION%.*}" latest; do
+          for tag in "$VERSION" $TAGS; do
             docker buildx imagetools create --tag "$HUB:$tag" "$IMAGE@$DIGEST"
             copied="$(docker buildx imagetools inspect "$HUB:$tag" --format '{{json .Manifest}}' | jq -er .digest)"
             [ "$copied" = "$DIGEST" ]

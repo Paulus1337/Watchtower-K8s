@@ -1,75 +1,114 @@
-Annotations on the workload are for one app, flags and variables of the controller for all apps. With `install.yaml` you need none of them to start.
+Use annotations for one app, flags or environment variables for controller defaults and workload labels for
+one-time requests. With `install.yaml` you need none of them to start.
 
 ## Annotations
 
-They belong on the Deployment, StatefulSet or DaemonSet itself and are read in every run. When a chart can only set annotations on the pods, they work in the pod template as well; the one on the workload wins. Nothing is read from the image, so its publisher cannot change how it is rolled.
+They belong on the Deployment, StatefulSet or DaemonSet itself and are read in every run. When a chart can only set annotations on the pods, most settings also work in the pod template. The workload setting wins. StatefulSet recovery must be set on the workload itself. Give every annotation a value: `kubectl apply` of version 1.32 drops all annotations of an object when one of them has none. `kubectl rollout undo` of a Deployment brings back its annotations of that earlier version too, see [going back](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#going-back-to-the-old-version). Nothing is read from the image, so its publisher cannot change how it is rolled.
 
 | Annotation | Values | Meaning |
 | --- | --- | --- |
-| `watchtower-k8s/enable` | `"true"`, `"false"` | `"false"`: leave this app alone. `"true"`: update it also when it is a StatefulSet or a DNS server, or when the controller runs with `--all=false`. |
-| `watchtower-k8s/monitor-only` | `"true"`, `"false"` | Report new images, never update. It is on when the flag or the annotation says so. The cooldown runs meanwhile: when you switch this off, a new image that was found more than a day ago is used in the next run. |
+| `watchtower-k8s/enable` | `"true"`, `"false"` | `"false"`: leave this app alone. `"true"`: update it also when it is a StatefulSet or a DNS server, when it has no probe although the controller runs with `--require-probes`, or when the controller runs with `--all=false`. |
+| `watchtower-k8s/monitor-only` | `"true"`, `"false"` | `"true"`: report new images unless you request [Update now](#update-now). `"false"`: update this app although the controller runs with `--monitor-only` (new in 0.4). A StatefulSet (without `--statefulsets`) and a DNS server need `watchtower-k8s/enable: "true"` as well. The cooldown runs meanwhile: when you switch this off, a new image that was found more than a day ago is used in the next run. |
 | `watchtower-k8s/containers` | container names, separated by commas | Follow [only these containers](#only-some-containers). Default: all containers and init containers. |
 | `watchtower-k8s/cooldown` | `0` to `720h` | Use this cooldown instead of `--cooldown`. |
+| `watchtower-k8s/window` | such as `02:00-05:00` or `sat,sun 00:00-24:00` | Start updates only in [this window](#an-update-window) (new in 0.4). Default: at any time. |
 | `watchtower-k8s/group` | `kind/name`, separated by commas | Update this app together with others, as [one group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups). |
 | `watchtower-k8s/group-witness` | `kind/name`, separated by commas | Apps that must stay up while the group is updated. |
-| `watchtower-k8s/group-rollback` | `"true"`, `"false"` | `"false"`: the group does not go back by itself after a failed update. |
+| `watchtower-k8s/statefulset-recovery` | `"off"`, `"evict"` | StatefulSet metadata only. Also requires the [controller switch and recovery permissions](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#statefulset-recovery). |
+| `watchtower-k8s/rollback` | `"true"`, `"false"` | Whether this app goes back by itself to the image of before after a failed update (new in 0.4). It wins over `WATCHTOWER_ROLLBACK`, which is `true` unless you change it. |
+| `watchtower-k8s/group-rollback` | `"true"`, `"false"` | Whether this group goes back by itself after a failed update. Without it the group follows `WATCHTOWER_ROLLBACK`. |
 
 In YAML, put the values in quotes: `watchtower-k8s/enable: "false"`.
 
-`enable: "false"` and `monitor-only: "true"` stop the controller for that app. They do not hold the app on its image. A pod that starts for another reason takes what the tag names at that moment (`Always`), or what its node has under the tag (`IfNotPresent`). The tag belongs to the node, not to the app: two apps with the same image and tag on one node share it, so the update of one moves it for the other, and a pod that moves to another node starts what that node has. To hold an app on exactly one image, write the digest of that image into its image field, for example with `kubectl set image -n default deployment/web web=nginx:1.27@sha256:...`. A digest that you type is yours: the controller leaves that container alone (`DigestPinned`) until you take the digest out.
+`enable: "false"` stops the controller for that app. `monitor-only: "true"` stops automatic updates. They do not hold the app on its image. A pod that starts for another reason takes what the tag names at that moment (`Always`), or what its node has under the tag (`IfNotPresent`). The tag belongs to the node, not to the app: two apps with the same image and tag on one node share it, so the update of one moves it for the other, and a pod that moves to another node starts what that node has. To hold an app on exactly one image, write the digest of that image into its image field, for example with `kubectl set image -n default deployment/web web=nginx:1.27@sha256:...`. A digest that you type is yours: the controller leaves that container alone (`DigestPinned`) until you take the digest out.
 
-The controller writes two annotations itself: `watchtower-k8s/state` on the workload and `watchtower-k8s/restartedAt` on the pod template. Do not edit them. It writes nothing else, and the image field stays as you wrote it. A [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) has two exceptions: the digests of its way back, and `minReadySeconds` of a DaemonSet on several nodes while its first node is updated. What 0.1 and 0.2 wrote is taken away again: the annotation `watchtower-k8s/images` on the pod template at the next update of the app, and the digest behind the tag of a container with `IfNotPresent` at the next update of that container.
+The controller writes these annotations itself: `watchtower-k8s/state` on the workload, `watchtower-k8s/restartedAt` on the pod template, and for containers with `IfNotPresent` on Kubernetes 1.36 and newer also `watchtower-k8s/approved` on the pod template, with [the exact image that new pods start](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#an-update-with-ifnotpresent). Do not edit them. It also removes the [Update now](#update-now) label when it accepts a request. On rollback the controller can put a digest behind a tag for a single app or a [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups). A group can also change `minReadySeconds` temporarily while the first node of a DaemonSet is updated. What 0.1 and 0.2 wrote is taken away again: the annotation `watchtower-k8s/images` on the pod template at the next update of the app, and the digest behind the tag of a container with `IfNotPresent` at the next update of that container.
+
+### An update window
+
+With `watchtower-k8s/window` an update of that app starts only in the hours that you name. `--window` (as a variable `WATCHTOWER_WINDOW`) names such hours for all apps at once; an app with the annotation follows its own, and `00:00-24:00` on one app means at any time for that app. New images are found and reported as always, and the message says when the update can start.
+
+| Value | Open |
+| --- | --- |
+| `"02:00-05:00"` | every night from 2 to 5 |
+| `"mon-fri 22:00-05:00"` | in the nights that begin on Monday to Friday, until 5 in the morning |
+| `"sat,sun 00:00-24:00"` | the whole weekend |
+
+- The times are UTC, until you name your time zone, with its summer time: `kubectl set env deployment/watchtower-k8s -n watchtower-k8s TZ=Europe/Amsterdam`. When clocks go back, both occurrences of a repeated local time count. When clocks go forward, a window that starts in the gap opens at the first valid minute if it is still within the window. The clock changes of Morocco during Ramadan are not known.
+- The controller wakes up when the first window opens, so a window may be shorter than the interval. An update that did not get its turn before its window closed starts when the window opens the next time.
+- An update that has started is finished, also when the window closes meanwhile. An app that is down still waits for the window.
+- A [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) waits until the windows of all its members are open at the same time. [Update now](#update-now) skips this wait once for an app or its whole group.
+- The window is for the updates of the controller. With `imagePullPolicy: Always` a pod that restarts for another reason takes the newest image at any time.
 
 ### Only some containers
 
 - A container that you leave out and that has `imagePullPolicy: Always` still gets what its tag points to whenever a pod is replaced, without a wait and without a pull before it. When you do not want that, pin it by digest.
 - One with `IfNotPresent` that you leave out starts what its node has under the tag, also at a restart that the controller makes for another container. That is the same image until something moves the tag on that node, such as the update of another container or app with the same image and tag. To keep it on one image, pin it by digest. A digest that 0.1 or 0.2 wrote behind its tag stays there for as long as you leave the container out.
 
-## Flags and variables
+## Registry notifications
 
-Every setting is a flag and an environment variable; the flag wins. With the release manifest, a variable is the easiest way:
+After a successful push, a CI job or an authenticated webhook receiver can ask Watchtower to check the tag again.
 
 ```sh
-kubectl set env deployment/watchtower-k8s -n watchtower-k8s WATCHTOWER_COOLDOWN=48h WATCHTOWER_INTERVAL=6h
+kubectl label -n shop deployment/web watchtower-k8s/check-now=true --overwrite
 ```
 
-| Flag | Variable | Default | Meaning |
-| --- | --- | --- | --- |
-| `--interval` | `WATCHTOWER_INTERVAL` | `1h` | Time between two runs, `1m` to `8760h`. Up to 10% is added at random. |
-| `--run-once` | `WATCHTOWER_RUN_ONCE` | `false` | Do one run, finish its updates and exit. |
-| `--all` | `WATCHTOWER_ALL` | `true` | Follow every app that is not annotated `enable: "false"`. With `--all=false` only apps with `enable: "true"` are followed. |
-| `--namespaces` | `WATCHTOWER_NAMESPACES` | empty | Look only in these namespaces. Empty means all. A name in which no app is found is logged once as `namespace without apps`. |
-| `--system-namespaces` | `WATCHTOWER_SYSTEM_NAMESPACES` | `false` | Follow the core apps in `kube-system`, `kube-public` and `kube-node-lease` too, see [Questions and limits](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits#can-it-update-the-core-apps-of-the-cluster). Not used when `--namespaces` is set. |
-| `--exclude-namespaces` | `WATCHTOWER_EXCLUDE_NAMESPACES` | `kube-system,kube-public,kube-node-lease` | Leave these namespaces out as well: a value of your own is added to these three. With `--system-namespaces` only your own are left out. Not used when `--namespaces` is set. |
-| `--monitor-only` | `WATCHTOWER_MONITOR_ONLY` | `false` | Report new images, never update. |
-| `--dry-run` | `WATCHTOWER_DRY_RUN` | `false` | Change nothing in the cluster and send nothing: no annotation, rollout, Event or webhook. The log says what would be updated, and the `summary` line after it counts such an app as `current`. |
-| `--cooldown` | `WATCHTOWER_COOLDOWN` | `24h` | How long a new image waits before it is used, `0` to `720h`. |
-| `--pull-first` | `WATCHTOWER_PULL_FIRST` | `true` | Have the nodes pull the new image before anything is restarted. For an app with `IfNotPresent` they pull its tag as well, which is how such an app gets a new image at all. With `false`, apps with `IfNotPresent` are not updated (`PullNeeded`), apps with `Always` are restarted without that pull, and DNS servers are only reported. |
-| `--max-rollouts` | `WATCHTOWER_MAX_ROLLOUTS` | `1` | How many apps may be updated at the same time, 1 to 100. |
-| `--rollout-timeout` | `WATCHTOWER_ROLLOUT_TIMEOUT` | `30m` | Report an update as failed after this time, `1m` to `8760h`. The pull before it gets at least 10 minutes, and large apps get more, see [How it works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-steps-in-detail). |
-| `--platforms` | `WATCHTOWER_PLATFORMS` | `auto` | `auto` reads the platforms from the nodes. Or a list such as `linux/amd64,linux/arm64`: use one when all nodes of a platform are away at times. |
-| `--pull-secrets` | `WATCHTOWER_PULL_SECRETS` | `false` | Use the image pull secrets of the pods of followed apps. |
-| `--auth-file` | `WATCHTOWER_AUTH_FILE` | empty | A file in the docker config format with registry credentials. |
-| `--ca-file` | `WATCHTOWER_CA_FILE` | empty | A PEM file with extra CA certificates for registries and the webhook. |
-| `--insecure-registries` | `WATCHTOWER_INSECURE_REGISTRIES` | empty | Image hosts to reach over plain HTTP, never with credentials. |
-| `--private-registries` | `WATCHTOWER_PRIVATE_REGISTRIES` | empty | Image hosts that may have a private address. |
-| `--registry-endpoints` | `WATCHTOWER_REGISTRY_ENDPOINTS` | empty | `host=url` pairs: reach the image host `host` at `url`. |
-| `--realm-allow` | `WATCHTOWER_REALM_ALLOW` | empty | `registryhost=realmhost` pairs: the token service `realmhost` may get the credentials of `registryhost`. |
-| `--notify-url-file` | `WATCHTOWER_NOTIFY_URL_FILE` | empty | A file with the URL of the webhook. |
-| `--notify-format` | `WATCHTOWER_NOTIFY_FORMAT` | `json` | `json` or `text`. |
-| `--listen` | `WATCHTOWER_LISTEN` | `127.0.0.1:8080` | Where the program answers its own probes and shows its metrics: `:port`, or an IP address with a port. The default exists only inside the pod, so no port is open. `:8080` would open it to the cluster, see [Metrics](https://github.com/Paulus1337/Watchtower-K8s/wiki/Notifications-and-metrics#metrics). Empty turns it off, and the probes of the manifest then check nothing. Set the variable and not the flag, because the probes read it too. |
-| `--probe` | none | | For the probes of the manifest: ask the running controller in the same container, print its answer and exit. `live` asks `/livez`, `ready` asks `/readyz`. The only variable it reads is `WATCHTOWER_LISTEN`. |
-| `--log-level` | `WATCHTOWER_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
-| `--version` | none | | Print the version and exit. |
+Set `watchtower-k8s/check-now` to the exact string `"true"` on the workload. Watchtower reads the registry
+itself and removes the label when it handles the request. The cooldown, update window, monitor-only setting
+and rollback hold still apply. An eligible update can start as usual. The label does not override a hold.
+
+Requests for the same app can merge while the label is present. Leave the label out of GitOps manifests.
+A scheduled scan can still find a missed push.
+
+Verify the sender, reject stale or repeated events and match the registry, repository and tag to a fixed target. Never take a Kubernetes target or command from the payload. Give the receiver only `get` and `patch` on that workload and restrict changes to this label with admission policy. See the [access example](#update-now). A webhook receiver needs no access to the controller. Keep `update-now` for an intentional override.
+
+## Update now
+
+**Any value of `watchtower-k8s/update-now` requests an update, even `"false"` or an empty string.** Leave
+the label absent unless you intend to update the app or its whole group once. An accepted request skips
+the update window and cooldown, allows one monitor-only update and permits one retry of a rolled-back image.
+Groups still wait at least ten minutes after a new candidate appears. The request does not authorize
+StatefulSet pod eviction. Normal safety checks still apply.
+
+Keep the label out of continuously applied manifests. Use `enable: "false"` to exclude an app. A label left
+on an excluded app can take effect if you enable it later. Once Watchtower saves the request in its state,
+removing the label does not cancel it.
+
+For a normal registry push use [Registry notifications](#registry-notifications).
+
+The REST API is [Kubernetes](https://kubernetes.io/docs/reference/using-api/api-concepts/). On a trusted machine run [`kubectl proxy`](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_proxy/) in another terminal for this example and stop it afterwards. It uses your own rights.
+
+```sh
+curl -fsS -o /dev/null -X PATCH -H 'Content-Type: application/merge-patch+json' \
+  -d '{"metadata":{"labels":{"watchtower-k8s/update-now":"true"}}}' \
+  http://127.0.0.1:8001/apis/apps/v1/namespaces/shop/deployments/web
+```
+
+An external MCP server can offer that same request for a fixed app and read the result from Events, the state annotation or the JSON log. Give automation its own account. For the PATCH above put this rule in a [Role](https://kubernetes.io/docs/reference/access-authn-authz/rbac/) in `shop` and bind it to that account. [`kubectl label`](https://github.com/kubernetes/kubernetes/blob/v1.32.0/staging/src/k8s.io/kubectl/pkg/cmd/label/label.go#L227-L255) also needs `get` on `web`.
+
+```yaml
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["web"]
+    verbs: ["patch"]
+```
+
+**This still allows the account to change the image or any other writable field of `web`.** Before granting access, restrict that account with a [ValidatingAdmissionPolicy and binding](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/) that deny every change except setting this label. Test as that account with `?dryRun=All` on the URL. The label alone should pass. The same patch with a second label or a change to `spec.replicas` must fail. If `web` belongs to a group, that one label can request an update of the whole group.
+
+The install file includes no automation Role or validation policy. Test the rules against your own admission policies.
+
+## Flags and variables
+
+Most settings accept both a flag and an environment variable. The flag wins. [Environment variables](https://github.com/Paulus1337/Watchtower-K8s/wiki/Environment-variables) lists every public setting, including the six values with no flag.
 
 - **Writing flags**: `--name=value`. A flag that is true or false may stand alone: `--monitor-only` is `--monitor-only=true`. Lists are separated by commas.
-- **Durations** are whole numbers with a unit: `s`, `m`, `h`, `d` (24 hours) or `w` (7 days), also combined, such as `90s`, `1h30m` or `7d`. Only `0` needs no unit.
-- **Mistakes stop the program**: an unknown flag or a value that is not valid gives one line in the log and exit code 2. An empty variable counts as given.
-- **Unknown variables** that start with `WATCHTOWER_` do not stop it; their names, never their values, are logged once in the line `variables ignored`.
+- **Invalid input** such as an unknown flag or an invalid boolean stops startup with exit code 2. See [Values and mistakes](https://github.com/Paulus1337/Watchtower-K8s/wiki/Environment-variables#values-and-mistakes) for exceptions.
+- **Command-only flags** include `--version` to print the version and `--probe` for Kubernetes. The probes run in the same container as the controller and check [health](https://github.com/Paulus1337/Watchtower-K8s/wiki/Notifications-and-metrics#health) without a network port. `hold` only waits in [pull pods](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull).
 
 ## Settings that need a file
 
-`--auth-file`, `--ca-file` and `--notify-url-file` name files, so that secrets are never in a flag or variable. Put them in a Secret and mount it. Leave out what you do not use.
+`--auth-file`, `--ca-file` and `--notify-url-file` name files, so that no secret has to stand in the Deployment. Put them in a Secret and mount it. Leave out what you do not use. There is a shorter way without a file and without this patch: the content itself in a variable [from a Secret](https://github.com/Paulus1337/Watchtower-K8s/wiki/Environment-variables#from-a-secret) (new in 0.4). The files are the way for credentials that a tool changes by itself.
 
 ```sh
 kubectl create secret generic watchtower-k8s-files -n watchtower-k8s \
@@ -102,14 +141,16 @@ spec:
               readOnly: true
 ```
 
-The auth file and the webhook URL are read again in every run. Restart the controller after a change of the CA file.
+Mount the directory as shown so Kubernetes can refresh the files. Watchtower reads the registry credentials
+and webhook URL again on each pass. Restart the controller after changing the CA file. To rotate credentials
+through Vault, see [Registries](https://github.com/Paulus1337/Watchtower-K8s/wiki/Registries).
 
 ## Exit codes
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Stopped by a signal, `--version`, a `--probe` with a good answer, or a `--run-once` run that could read every namespace. |
-| 1 | The cluster configuration, the CA file or the port of the listener could not be used, the system gave no random numbers, the nodes may not be listed with `--platforms=auto`, a `--probe` got no good answer, or a `--run-once` run could not read the cluster or one of its namespaces. |
+| 1 | The cluster configuration, the CA file or the local probe socket could not be used, the system gave no random numbers, the nodes may not be listed with `--platforms=auto`, a `--probe` got no good answer, or a `--run-once` run could not read the cluster or one of its namespaces. |
 | 2 | A mistake in a flag or variable. |
 
 When a run cannot read the cluster, the controller stays up and tries again after 1, 2, 4 and so on minutes, at most the interval.

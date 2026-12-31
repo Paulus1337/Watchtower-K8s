@@ -6,9 +6,13 @@ updates:
       interval: weekly
   - package-ecosystem: cargo
     directory: /
+    allow:
+      - dependency-type: all
     schedule:
-      interval: weekly
+      interval: cron
+      cronjob: "17 3 * * *"
   - package-ecosystem: docker
     directory: /
     schedule:
-      interval: weekly
+      interval: cron
+      cronjob: "27 3 * * *"

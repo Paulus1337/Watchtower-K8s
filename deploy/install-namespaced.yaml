@@ -5,6 +5,33 @@ metadata:
   namespace: watchtower-k8s
 automountServiceAccountToken: false
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: watchtower-k8s-pull
+  namespace: watchtower-k8s
+rules:
+  - apiGroups: [apps]
+    resources: [daemonsets]
+    verbs: [create, delete, list]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: watchtower-k8s-pull
+  namespace: watchtower-k8s
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: watchtower-k8s-pull
+subjects:
+  - kind: ServiceAccount
+    name: watchtower-k8s
+    namespace: watchtower-k8s
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -49,7 +76,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: watchtower-k8s
-          image: ghcr.io/paulus1337/watchtower-k8s:0.3.0
+          image: ghcr.io/paulus1337/watchtower-k8s:0.4.0-dev.1
           args:
             - --namespaces=apps
             - --platforms=linux/amd64
@@ -65,13 +92,6 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 60
             timeoutSeconds: 10
-          resources:
-            requests:
-              cpu: 10m
-              memory: 16Mi
-            limits:
-              cpu: 200m
-              memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -89,6 +109,17 @@ spec:
       app.kubernetes.io/name: watchtower-k8s
   policyTypes: [Ingress]
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: watchtower-k8s-pull
+  namespace: watchtower-k8s
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: watchtower-k8s-pull
+  policyTypes: [Ingress, Egress]
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -97,10 +128,13 @@ metadata:
 rules:
   - apiGroups: [apps]
     resources: [deployments, statefulsets, daemonsets]
-    verbs: [get, list, patch]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get]
   - apiGroups: [""]
     resources: [pods]
-    verbs: [list]
+    verbs: [list, watch]
   - apiGroups: [""]
     resources: [pods/ephemeralcontainers]
     verbs: [patch]
