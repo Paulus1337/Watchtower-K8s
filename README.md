@@ -18,6 +18,8 @@ Publishers can move tags such as `latest`, `stable` or `16` while your pods keep
 
 One small container, written in Rust, with no database and no open port. Made for small and home clusters.
 
+[![Watchtower-K8s 0.4.0-dev.2 checks tags, pins digests and watches Kubernetes rollouts.](https://raw.githubusercontent.com/Paulus1337/Watchtower-K8s/main/diagram.svg)](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works)
+
 ## Install
 
 ```sh

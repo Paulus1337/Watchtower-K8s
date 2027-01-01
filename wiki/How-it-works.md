@@ -2,6 +2,8 @@
 
 Watchtower follows tags such as `latest`, `stable`, `edge`, `main`, `16` or `1.27`. An image without a tag means `latest`. Updates keep the tag and pull policy and append the selected digest to the image field. The controller remembers which pins it manages. A digest you supplied yourself stays in place.
 
+![Watchtower-K8s 0.4.0-dev.2 checks tags, pins digests and watches Kubernetes rollouts.](https://raw.githubusercontent.com/Paulus1337/Watchtower-K8s/main/diagram.svg)
+
 | App | What happens with a new image |
 | --- | --- |
 | Deployment or DaemonSet with `IfNotPresent` | New pods use the selected [image digest](#an-update-with-ifnotpresent). A cached copy of that digest can be reused. |
