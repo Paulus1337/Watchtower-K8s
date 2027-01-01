@@ -1,5 +1,9 @@
 ## Events
 
+For enabled CronJobs, `Updating` means the new digest is in the template. `Updated` requires a matching scheduled
+Job to complete. `UpdateRolledBack` restores the previous images for future Jobs. Existing Jobs continue unchanged.
+Use `kubectl events --for cronjob/backup -n shop` to see these events on a CronJob called `backup`.
+
 Check the app with `kubectl describe deployment web` or `kubectl events --for deployment/web`. For the namespace
 in time order use `kubectl get events --sort-by=.metadata.creationTimestamp`. Kubernetes keeps Events for one
 hour by default. Some distributions keep them for only a few minutes. Use the state annotation or the log for
@@ -14,15 +18,13 @@ has its own allowance of 20. The log still includes reports beyond these limits 
 | `UpdateAvailable` | Normal | A new image was found, with the old and the new [version](#versions-in-messages) and the time it can be used. |
 | `Updating` | Normal | The pods are being replaced. |
 | `Updated` | Normal | The rollout finished, and the pods stay up with the new image. When there is an older image to go back to, the message ends with the command for it. |
-| `UpdateUnverified` | Warning | The rollout finished, but not every pod is known to run the new image. With `IfNotPresent` the message names the pods that started another image, which their node had under the tag, for example because that node had no pod of the app when the tag was pulled: the nodes then pull the tag once more and the app is restarted again, at once the first time and later at most once a week. With `Always`, usually the nodes pull through a mirror or cache that is behind, and the app is not restarted again for this image. Or the app was scaled to 0 before its new pods could be checked. |
-| `UpdateFailed` | Warning | The image or its tag could not be pulled on a node, a node got another image for the tag than the registry names, the cluster or [one of its admission policies](https://github.com/Paulus1337/Watchtower-K8s/wiki/Security-and-privacy#signatures-of-your-images) refused the update, or the rollout failed, took too long or was superseded. After a rollout that failed, the message says that the app goes back by itself, or it ends with the command that goes back. |
+| `UpdateUnverified` | Warning | The rollout finished without enough evidence that the pods run the intended images. Compare the pod image IDs with the pinned template. |
+| `UpdateFailed` | Warning | The rollout failed, Kubernetes refused an update, or a new pod could not start or pull the selected image. Check the workload and pod Events. |
 | `UpdateRolledBack` | Warning | An update failed, and the app, or this member of a [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups), runs its old image again, held by a digest until the next new image. |
 | `RollbackFailed` | Warning | The cluster refused the old images, the rollback timed out, or the replacement pods could not confirm the requested images. The controller does not start another rollback. |
 | `Skipped` | Warning | Something keeps the app from being followed or updated, with [the codes that say what](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated#reasons-and-codes). |
 
-On Kubernetes 1.36 and newer (for apps with `Always` 1.35) the nodes pull through a DaemonSet `watchtower-pull-...` in the namespace `watchtower-k8s`, and the Events of that pull are there: `kubectl get events -n watchtower-k8s`.
-
-Where [pull containers](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull) are used instead, they make the Events `Pulling`, `Pulled` and sometimes `Failed` of the kubelet on the pods of the app. They are listed by `kubectl describe pod` under `Ephemeral Containers`, always as failed to start, which is right: they are only there for the pull. An app with `IfNotPresent` gets up to two of them on each of its nodes for every try of a new image, one for the image and one for its tag. They are gone when the pod is replaced. From Kubernetes 1.38 on the kubelet also counts such a start in its own metrics `kubelet_sync_result_errors_total` and `kubelet_pod_worker_errors_total`.
+Kubernetes records `Pulling`, `Pulled` and failed image pulls on the actual workload pods. Check their Events in the workload namespace. The controller creates no helper workloads.
 
 ### Versions in messages
 
@@ -36,13 +38,13 @@ When an image has no such label, both have the same version, or the registry doe
 
 ## Log
 
-One line per report, with `key=value` pairs, on standard output. Log tools know this form as logfmt and read it without a rule: in Loki, for example, `{namespace="watchtower-k8s"} | logfmt | level="warn"` finds the warnings, with the same names and values as below, and Fluent Bit has the parser format `logfmt`. So the one log serves a person and a collector. The digests are shortened here:
+One line per report, with `key=value` pairs, on standard output. Log tools know this form as logfmt and read it without a rule: in Loki, for example, `{namespace="watchtower-k8s"} | logfmt | level="warn"` finds the warnings, with the same names and values as below, and Fluent Bit has the parser format `logfmt`. So the one log serves a person and a collector. This example illustrates the development build with shortened digests. Earlier builds can have different fields.
 
 ```text
-time=2026-12-19T10:00:00Z level=info msg=started version=0.4.0-dev.1 interval=1h run_once=false all=true exclude_namespaces=kube-system,kube-public,kube-node-lease monitor_only=false dry_run=false cooldown=24h pull_first=true max_rollouts=1 rollout_timeout=30m platforms=auto pull_secrets=false auth_file=false ca_file=false notify=false log_level=info
+time=2026-12-19T10:00:00Z level=info msg=started version=0.4.0-dev.2 interval=1h run_once=false all=true exclude_namespaces=kube-system,kube-public,kube-node-lease monitor_only=false dry_run=false cooldown=24h max_rollouts=1 rollout_timeout=30m platforms=auto pull_secrets=false auth_file=false ca_file=false notify=false log_level=info
 time=2026-12-19T10:00:01Z level=info msg=UpdateAvailable kind=Deployment namespace=default name=web container=app image=ghcr.io/example/app:stable old=sha256:1111... new=sha256:2222... text="app: ghcr.io/example/app:stable 1.27.3 to 1.27.4, eligible at 2026-12-20T10:00:01Z"
 time=2026-12-19T10:00:01Z level=warn msg=lookup image=registry.example.com/team/api:stable result=Unauthorized detail="HEAD registry.example.com: status 401"
-time=2026-12-19T10:00:01Z level=info msg=summary workloads=12 containers=15 current=13 pending=1 available=0 held=1 pulling=0 rolling=0 failed=0 unverified=0
+time=2026-12-19T10:00:01Z level=info msg=summary workloads=12 containers=15 current=13 pending=1 available=0 held=1 pulling=0 rolling=0 failed=0 unverified=0 discovered=14 monitored=12 updateable=11 skipped=2 degraded=false
 time=2026-12-20T10:32:12Z level=info msg=Updating kind=Deployment namespace=default name=web text="app 1.27.3 to 1.27.4"
 time=2026-12-20T10:34:13Z level=info msg=Updated kind=Deployment namespace=default name=web text="app 1.27.3 to 1.27.4; to go back: kubectl set image -n default deployment/web app=ghcr.io/example/app:stable@sha256:1111..."
 time=2026-12-21T04:10:40Z level=warn msg=UpdateFailed kind=Deployment namespace=default name=blog text="the progress deadline was exceeded; to go back: kubectl set image -n default deployment/blog php=docker.io/example/blog:2@sha256:3333..."
@@ -57,7 +59,7 @@ When a required registry check fails, a container that was `current` or had no p
 `watchtower_registry_lookups_total{result="unauthorized"}` in metrics. Other statuses keep their meaning.
 Watchtower keeps the last known digests for the next check.
 
-`debug` adds a line for every registry check that worked, for every pull that was asked for, and the codes that were reported before.
+`debug` adds successful registry lookups and repeated reports.
 
 **As JSON.** With `--log-format=json` (new in 0.4) every line is one JSON object with the same names and values, for a log tool that wants JSON. It comes instead of the form above, not beside it. All values are text:
 
@@ -92,7 +94,7 @@ The other way is a file, which is read again in every run and so suits a URL tha
 - With `--cluster-name=home` every message starts with `Cluster home` and the JSON includes `"cluster":"home"`.
 - `WATCHTOWER_NOTIFY_START=true` adds the version and app count on the first completed full scan after startup.
   Even with `--notify-on=failures` and no news, it sends a message such as
-  `watchtower-k8s 0.4.0-dev.1 started, 12 apps followed`. Without this setting a quiet run sends nothing.
+  `watchtower-k8s 0.4.0-dev.2 started, 12 apps followed`. Without this setting a quiet run sends nothing.
 - **The name without that setting**: Kubernetes itself keeps no name of a cluster that a program could read, so there is no default that fits everybody, and nothing is guessed. One case is covered: Cluster API writes the name of the cluster on every node (the annotation `cluster.x-k8s.io/cluster-name`), and Watchtower-K8s reads the nodes anyway for their platforms. When all nodes that have this annotation name the same cluster, and you set no name, the messages carry that one. It is read again in every full run. With `--platforms=...` the nodes are not read, so there is no name unless you set one. A name that you set always wins.
 - When the URL cannot be used (the file is missing, or the file or the variable does not hold one http or https URL), a run without news says `webhook not ready` in the log, and a run with news says `webhook not sent` with the same cause.
 - With `--notify-format=text` the body is only the text, which suits ntfy, for example. Otherwise it is JSON, formatted here for reading and with a shortened digest:
@@ -169,7 +171,7 @@ Set `WATCHTOWER_METRICS_URL` to the full metrics endpoint of your OTLP/HTTP JSON
 | --- | --- | --- |
 | `watchtower_build_info{version}` | gauge | Always 1, with the version. |
 | `watchtower_scans_total` | counter | Full scans, including failed scans. |
-| `watchtower_scans_failed_total` | counter | Full scans that could not read the cluster or a namespace. |
+| `watchtower_scans_failed_total` | counter | Full scans that failed or reported [degraded coverage](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated#read-the-scan-summary), counted once per scan. |
 | `watchtower_last_scan_timestamp_seconds` | gauge | End of the last full scan. |
 | `watchtower_scan_duration_seconds` | gauge | Duration of the last full scan. |
 | `watchtower_containers_scanned` | gauge | Containers with a tracked status. |

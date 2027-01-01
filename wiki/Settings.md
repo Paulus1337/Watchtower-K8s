@@ -20,9 +20,17 @@ They belong on the Deployment, StatefulSet or DaemonSet itself and are read in e
 
 In YAML, put the values in quotes: `watchtower-k8s/enable: "false"`.
 
-`enable: "false"` stops the controller for that app. `monitor-only: "true"` stops automatic updates. They do not hold the app on its image. A pod that starts for another reason takes what the tag names at that moment (`Always`), or what its node has under the tag (`IfNotPresent`). The tag belongs to the node, not to the app: two apps with the same image and tag on one node share it, so the update of one moves it for the other, and a pod that moves to another node starts what that node has. To hold an app on exactly one image, write the digest of that image into its image field, for example with `kubectl set image -n default deployment/web web=nginx:1.27@sha256:...`. A digest that you type is yours: the controller leaves that container alone (`DigestPinned`) until you take the digest out.
+For [managed CronJobs](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#cronjobs), set `enable`, `monitor-only`, `containers`, `cooldown`, `window` and `rollback` on the CronJob's top-level `metadata.annotations` as needed. Enable `WATCHTOWER_CRONJOBS=true` or `--cronjobs` on the controller. Keep group annotations and one-time request labels off CronJobs. Watchtower uses the scheduled Job result to confirm a new template. Disabling updates leaves existing image pins in place.
 
-The controller writes these annotations itself: `watchtower-k8s/state` on the workload, `watchtower-k8s/restartedAt` on the pod template, and for containers with `IfNotPresent` on Kubernetes 1.36 and newer also `watchtower-k8s/approved` on the pod template, with [the exact image that new pods start](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#an-update-with-ifnotpresent). Do not edit them. It also removes the [Update now](#update-now) label when it accepts a request. On rollback the controller can put a digest behind a tag for a single app or a [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups). A group can also change `minReadySeconds` temporarily while the first node of a DaemonSet is updated. What 0.1 and 0.2 wrote is taken away again: the annotation `watchtower-k8s/images` on the pod template at the next update of the app, and the digest behind the tag of a container with `IfNotPresent` at the next update of that container.
+`enable: "false"` stops the controller for that app. `monitor-only: "true"` stops automatic updates. Neither setting freezes a moving tag. To hold a specific version, put the digest in your own manifest. Keep existing controller pins if you disable updates.
+
+The controller records `watchtower-k8s/state` on the workload and `watchtower-k8s/restartedAt` on the pod template. It pins updated regular and init container images by digest and removes an accepted request label. A group can also change `minReadySeconds` temporarily during a DaemonSet update. Keep these changes together when [reconciling manifests](https://github.com/Paulus1337/Watchtower-K8s/wiki/Helm-and-GitOps). The `watchtower-k8s/images` annotation records which pins Watchtower manages on ordinary workloads. The optional Kubernetes 1.36+ admission policy reads `watchtower-k8s/approved` on older templates. New pins work directly in the workload template.
+
+### Invalid workload settings
+
+Put `watchtower-k8s/check-now` and `watchtower-k8s/update-now` in the workload's `metadata.labels`. Set `check-now` to `"true"` or remove it. Put settings in annotations. The state and StatefulSet recovery annotations belong on the workload. Restart and approved-image annotations belong on the pod template.
+
+Watchtower skips the affected workload for a misplaced key, an unknown `watchtower-k8s/` label or a non-string value on a recognized key. The log shows `degraded`, `mode=skipped` and the error. Eviction on a different workload kind or together with `watchtower-k8s/rollback: "false"` also causes a skip. Correct the manifest and check the next scan. Other independent workloads continue.
 
 ### An update window
 
@@ -38,14 +46,15 @@ With `watchtower-k8s/window` an update of that app starts only in the hours that
 - The controller wakes up when the first window opens, so a window may be shorter than the interval. An update that did not get its turn before its window closed starts when the window opens the next time.
 - An update that has started is finished, also when the window closes meanwhile. An app that is down still waits for the window.
 - A [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) waits until the windows of all its members are open at the same time. [Update now](#update-now) skips this wait once for an app or its whole group.
-- The window is for the updates of the controller. With `imagePullPolicy: Always` a pod that restarts for another reason takes the newest image at any time.
+- Update windows govern controller changes. A pod with an unpinned tag and `Always` can pick up a newer image whenever it starts.
 
 ### Only some containers
 
-- A container that you leave out and that has `imagePullPolicy: Always` still gets what its tag points to whenever a pod is replaced, without a wait and without a pull before it. When you do not want that, pin it by digest.
-- One with `IfNotPresent` that you leave out starts what its node has under the tag, also at a restart that the controller makes for another container. That is the same image until something moves the tag on that node, such as the update of another container or app with the same image and tag. To keep it on one image, pin it by digest. A digest that 0.1 or 0.2 wrote behind its tag stays there for as long as you leave the container out.
+A container outside the selection keeps its image field. If that field names a moving tag without a digest, `Always` can start a different image after another container updates. With `IfNotPresent`, the node may reuse a cached image for the tag. Pin excluded images yourself when you need a specific version.
 
 ## Registry notifications
+
+The `check-now` label applies to Deployments, DaemonSets and StatefulSets. CronJobs use scheduled scans.
 
 After a successful push, a CI job or an authenticated webhook receiver can ask Watchtower to check the tag again.
 
@@ -64,11 +73,13 @@ Verify the sender, reject stale or repeated events and match the registry, repos
 
 ## Update now
 
+Use this request only on a Deployment, DaemonSet or StatefulSet. A CronJob with this label is held until you remove it.
+
 **Any value of `watchtower-k8s/update-now` requests an update, even `"false"` or an empty string.** Leave
 the label absent unless you intend to update the app or its whole group once. An accepted request skips
 the update window and cooldown, allows one monitor-only update and permits one retry of a rolled-back image.
 Groups still wait at least ten minutes after a new candidate appears. The request does not authorize
-StatefulSet pod eviction. Normal safety checks still apply.
+StatefulSet pod eviction. Normal safety checks still apply. The label cannot override [degraded monitoring](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated#read-the-scan-summary) caused by missing permissions or unverifiable ownership.
 
 Keep the label out of continuously applied manifests. Use `enable: "false"` to exclude an app. A label left
 on an excluded app can take effect if you enable it later. Once Watchtower saves the request in its state,
@@ -104,7 +115,21 @@ Most settings accept both a flag and an environment variable. The flag wins. [En
 
 - **Writing flags**: `--name=value`. A flag that is true or false may stand alone: `--monitor-only` is `--monitor-only=true`. Lists are separated by commas.
 - **Invalid input** such as an unknown flag or an invalid boolean stops startup with exit code 2. See [Values and mistakes](https://github.com/Paulus1337/Watchtower-K8s/wiki/Environment-variables#values-and-mistakes) for exceptions.
-- **Command-only flags** include `--version` to print the version and `--probe` for Kubernetes. The probes run in the same container as the controller and check [health](https://github.com/Paulus1337/Watchtower-K8s/wiki/Notifications-and-metrics#health) without a network port. `hold` only waits in [pull pods](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull).
+- **Command-only flags** include [`--doctor`](#check-controller-access) to review access, `--version` to print the version and `--probe` for Kubernetes. The probes run in the same container as the controller and check [health](https://github.com/Paulus1337/Watchtower-K8s/wiki/Notifications-and-metrics#health) without a network port.
+
+## Check controller access
+
+Run the command inside the controller container with its ServiceAccount. Your operator account needs permission to run `kubectl exec`. The example uses the standard install.
+
+```sh
+kubectl exec -n watchtower-k8s deployment/watchtower-k8s -- /watchtower-k8s --doctor
+```
+
+The new process reads the container environment. Repeat any controller flags that affect access, including `--namespaces` and `--platforms` for a namespaced install. It checks the Kubernetes version and asks the API server about permissions with SelfSubjectAccessReviews. With automatic platform detection or StatefulSet eviction enabled, it checks whether it can list Nodes and reports available platforms and runtimes. It warns when a node is deleting, lacks a confirmed Ready condition or reports an unfamiliar runtime or version format. Node status cannot confirm whether a particular image will pull or start. Providing an explicit platform list skips that check when eviction is off. It exits without scanning registries, changing workloads or trying an eviction.
+
+With `--platforms=auto`, a denied Node list review gives a warning. A running controller that receives HTTP 403 while listing Nodes continues to monitor images. It needs Node access or explicit platforms to make updates.
+
+Read `fail` for required checks and `warn` for optional permissions and limitations. Missing watch or broad patch permissions produce warnings. Polling can replace watches and some workloads may only be monitored. Even with `--try-patch`, the diagnostic command reports broad permissions. A successful review cannot confirm named grants, admission decisions or registry access. See [Minimal access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#patch-permissions) before using `--try-patch` or `--assume-replicasets`. Both default to `false`.
 
 ## Settings that need a file
 
@@ -149,8 +174,8 @@ through Vault, see [Registries](https://github.com/Paulus1337/Watchtower-K8s/wik
 
 | Exit code | Meaning |
 | --- | --- |
-| 0 | Stopped by a signal, `--version`, a `--probe` with a good answer, or a `--run-once` run that could read every namespace. |
-| 1 | The cluster configuration, the CA file or the local probe socket could not be used, the system gave no random numbers, the nodes may not be listed with `--platforms=auto`, a `--probe` got no good answer, or a `--run-once` run could not read the cluster or one of its namespaces. |
+| 0 | A successful `--doctor` or `--probe`, `--version`, a normal stop by signal, or a completed `--run-once` without degraded coverage. |
+| 1 | A required `--doctor` check or probe failed, or the controller could not start. Also returned by `--run-once` for a failed scan, partial coverage or unfinished work at the run deadline. |
 | 2 | A mistake in a flag or variable. |
 
-When a run cannot read the cluster, the controller stays up and tries again after 1, 2, 4 and so on minutes, at most the interval.
+Check the [coverage fields](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated#read-the-scan-summary) and container statuses separately. A completed scan can still report a failed image check. In continuous mode a temporary cluster read failure triggers retries after 1, 2, 4 and then successively longer minutes up to the configured interval.

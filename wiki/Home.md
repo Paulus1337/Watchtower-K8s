@@ -1,6 +1,6 @@
-Watchtower-K8s updates the apps of a small or home cluster when the image behind their tag is new. Start with [Install](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install).
+Watchtower-K8s is an independent Kubernetes add-on for container image updates. It follows image tags and asks Kubernetes to roll out approved digests. Start with [Install](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install).
 
-These pages describe the 0.4 [prerelease](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#try-a-prerelease).
+These pages describe the 0.4 development tree. Earlier [prereleases](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#try-a-prerelease) may have different permissions and update behavior.
 The standard install command follows the latest stable release.
 
 ## Pages
@@ -9,6 +9,7 @@ The standard install command follows the latest stable release.
 | --- | --- |
 | [Install, update, uninstall](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install) | The first day, the image from Docker Hub, prereleases, a variant for a few namespaces, a CronJob, how the controller itself is updated |
 | [Environment variables](https://github.com/Paulus1337/Watchtower-K8s/wiki/Environment-variables) | Every setting of the controller: how to set one, the ones most people want, all defaults |
+| [Dashboard example](https://github.com/Paulus1337/Watchtower-K8s/wiki/Dashboard) | See image updates beside Kubernetes workload readiness in two screenshots |
 | [Minimal access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access) | Every right it needs and why, what it never gets, how to give it less |
 | [How it works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works) | Which apps are updated, how an update goes, going back to the old version |
 | [Apps that belong together](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) | Update several apps in order and roll them back together |
@@ -24,7 +25,7 @@ The standard install command follows the latest stable release.
 ## What it never does
 
 - It never picks another tag: `1.27` stays `1.27`, also when `1.28` exists.
-- The controller keeps your tag with both pull policies. It can add a digest when a single app or a [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) goes back after a failed update.
+- Updates keep the tag and pin the selected image by digest. Kubernetes handles image pulls when it starts the pod. No helper pods, pull DaemonSets or ephemeral containers are needed.
 - StatefulSets start in monitor-only mode. Use `watchtower-k8s/enable: "true"` for one app or `--statefulsets` for all.
   [Update now](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#update-now) still requires this opt-in.
 - It never touches the core apps in `kube-system`, `kube-public` and `kube-node-lease`, unless you ask for it with `--system-namespaces` or name them in `--namespaces`.

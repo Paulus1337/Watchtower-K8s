@@ -7,11 +7,11 @@ For the rest, pick what fits:
 | --- | --- |
 | Private images, and pull secrets in the cluster | [Pull secrets](#pull-secrets) |
 | Private images, and one account for all of them | [One file with credentials](#one-file-with-credentials) |
-| Private images that a standby node should have as well | [Private images on every node](#private-images-on-every-node) |
+| Private images that must start on several nodes | [Private images on every node](#private-images-on-every-node) |
 | A log line `credentials not sent to realm ...` | [Token services on another host](#token-services-on-another-host) |
 | Your own registry at home or in the cluster | [Private addresses, private CA and plain HTTP](#private-addresses-private-ca-and-plain-http) |
 | Images such as `localhost:5000/app` | [Node-local registries](#node-local-registries) |
-| Nodes that pull through a mirror, or the code `NodeTag` | [Node-local registries](#node-local-registries), the last paragraph |
+| Nodes that pull through a mirror | [Node-local registries](#node-local-registries), the last paragraph |
 | `RateLimited` or `Budget` for Docker Hub | [Docker Hub rate limits](#docker-hub-rate-limits) |
 
 ## Pull secrets
@@ -104,27 +104,13 @@ Nodes still need their own pull credentials, such as the app's pull secrets or a
 
 ## Private images on every node
 
-With `--pull-first` enabled, Watchtower can use a DaemonSet to pull the image on eligible nodes, including
-standby nodes. This needs Kubernetes 1.36 or newer, or 1.35 for `Always`. See
-[the pull](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull) for the other requirements.
-The DaemonSet runs in the controller namespace and cannot use pull secrets from another namespace.
-For a private image, use one of these options.
+The controller needs registry access to resolve tags. Kubernetes separately needs access to pull the exact image when a pod starts. A successful registry check cannot prove the node can pull the image.
 
-- The node has a login for the registry of its own, in the configuration of its container runtime or through a credential provider.
-- The pod of the controller has a login in its `imagePullSecrets`. The pods that pull get the same ones:
+Give the workload a matching `imagePullSecrets` entry in its namespace or use a node credential provider. Check every node pool where the workload may run, including standby nodes. Watchtower does not start helper pods or copy Secrets between namespaces.
 
-```sh
-kubectl create secret docker-registry pull-login -n watchtower-k8s \
-  --docker-server=ghcr.io --docker-username=example --docker-password=a-token-that-may-only-read
-kubectl patch deployment watchtower-k8s -n watchtower-k8s \
-  -p '{"spec":{"template":{"spec":{"imagePullSecrets":[{"name":"pull-login"}]}}}}'
-```
+[CronJobs](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#cronjobs) and Deployments with assumed ownership do not supply pod credentials. For private registry checks, give Watchtower its own [read-only login](#one-file-with-credentials). Keep the workload's pull credentials in place.
 
-Use the account of the pull secrets of your apps: from Kubernetes 1.35 on a node asks the registry again when a pod has another login than the one that its image was pulled with, or none. A login is the same when it is the same Secret, or a Secret with exactly the same content (an e-mail address in it counts too). So with such a login of the controller, every app also pulls the new image through its running pods before the restart, with its own pull secrets (new in 0.4): the node asks then, and not when the new pod starts.
-
-The same digest can exist in several repositories. Permission to pull from one repository says nothing about another. The controller checks each repository separately and keeps results separate for pods with different `imagePullSecrets`. When two containers in a pod share a repository and digest, one pull is enough. If either container uses `Always` and the pod has pull secrets, the kubelet asks the registry even when the image is cached.
-
-Without a login for the DaemonSet, the nodes that run the app can pull the image through its pods with their own pull secrets. Other nodes try when a pod of the app starts there. The controller never gives the credentials from `--auth-file` or `WATCHTOWER_AUTH` to a pod.
+Authorization applies per repository even if two repositories contain the same digest.
 
 ## Token services on another host
 
@@ -161,7 +147,7 @@ kubectl set env deployment/watchtower-k8s -n watchtower-k8s \
 
 An endpoint may be `http` or `https` and may have any address, except that of the API server. A path prefix such as `/cache` is allowed. Leave out `/v2/`. The controller adds it and rejects an endpoint with a `v2` path segment. Credentials are never sent to an endpoint.
 
-The same setting points the controller to a mirror or a pull-through registry that your nodes use, for example `docker.io=https://mirror.example.com`. Do that when the mirror can be behind the registry: the controller then sees a tag as your nodes do. Otherwise a node can get an older image for a tag than the one that the controller asked for. On Kubernetes before 1.36, an app with `IfNotPresent` is then not restarted, and is reported with the code `NodeTag` until a later try works or the tag changes. From 1.36 on such a node asks the mirror for exactly the approved image.
+An endpoint such as `docker.io=https://mirror.example.com` lets Watchtower check the mirror that your nodes use. Ensure the mirror serves the selected digest on every required platform. If a node cannot pull a pinned digest, Kubernetes reports the pull failure. A different image behind the tag cannot satisfy the pin.
 
 ## What is never done with credentials
 

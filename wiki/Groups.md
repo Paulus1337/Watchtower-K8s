@@ -1,5 +1,5 @@
 Some apps work together, such as the parts of a network plugin. A group updates them as one release. The controller
-pulls the new images first and restarts the members that need them in your order. By default it tries to put back the
+pins the selected images and restarts the members that need them in your order. By default it tries to restore the
 previous images if the rollout fails.
 
 A group is something you make. Without the annotation below nothing on this page happens, and every other app is updated as before.
@@ -43,11 +43,8 @@ allows one group update even with monitor-only members. Dry runs, probe requirem
    minutes apart can go out together. The controller checks the members and witnesses and reports `GroupWaits` when
    one holds up the update.
 2. **Ask.** The controller sends the proposed image changes to the API server as a dry run. If admission refuses one,
-   you get `UpdateFailed` before any pull or restart.
-3. **Pull.** A [DaemonSet](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull) asks eligible
-   nodes to pull the new images and the old ones for the way back. The apps keep running. If a required pull misses
-   its deadline, the update stops before any restart. After half the time, a missing copy of an old image can give a
-   warning instead. Check `Updating` for nodes that missed the pull and for risks to rollback.
+   the group waits or reports failure before starting that rollout.
+3. **Pin.** The controller prepares the selected digest for each image. Kubernetes pulls images only when starting the real workload pods. A successful preview cannot guarantee a successful pull.
 4. **Restart in order.** For a DaemonSet with more than one desired pod, the controller raises `minReadySeconds` to
    600 if it was lower. It restores the setting once a new pod has been Ready for a minute and the checks pass.
    The DaemonSet strategy determines how many pods can change at once.
@@ -56,15 +53,6 @@ allows one group update even with monitor-only members. Dry runs, probe requirem
 
 A group counts as one update for `--max-rollouts`. During a rollout the controller checks at least once a minute
 under normal conditions. Workload and pod changes can wake it sooner.
-
-**When the fallback applies.** Step 3 uses a DaemonSet when image volumes work and either
-all containers pull with `Always` or
-[the policy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#the-admission-policy) works for
-`IfNotPresent`. Image volumes need Kubernetes 1.35 or newer and a compatible runtime. The policy needs
-Kubernetes 1.36 or newer. Otherwise the controller uses the older method.
-
-- Every node that runs a pod of any member pulls every new image of the group by its digest, through pull containers, also the images of a member that has no pod there now: its next pod may land on that node. A node that does not have the image of before pulls that one too.
-- Then every node pulls the tags, as in [an update with IfNotPresent](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#an-update-with-ifnotpresent), also for members with `Always`. A node that gets another image than the registry names ends the update.
 
 ## The checks
 
@@ -81,14 +69,11 @@ rollout or a failed baseline check. It normally waits for three consecutive obse
 before reporting `UpdateFailed`. There is also a time limit for the group.
 
 **The way back.** With automatic rollback on, the controller applies the previous digests in reverse member order.
-With `IfNotPresent` and a working admission policy on Kubernetes 1.36 or newer, the digest goes in the pod template
-annotation `watchtower-k8s/approved`. Otherwise it goes behind the tag in the image field. With `Always`, the registry
-must still serve the old digest. Look for `UpdateRolledBack` on the members that went back.
+Each restored image field includes its previous digest. Keep that content available in the registry. Look for `UpdateRolledBack` on the members that went back.
 
 - The group normally rests for a night after a failed update and skips that release. After a successful automatic rollback, Update now allows one retry without the night's wait. It leaves your own digest pins in place.
-- The controller keeps its pins until the next new release or an explicit retry. It removes its pins as it updates
-  the affected containers.
-- A manifest of yours or a GitOps tool that takes a digest or that annotation out earlier starts the release that failed. The members then report `PinLost`. Write the digest in your manifest too, until there is a newer release.
+- A later update replaces the previous pins with the new digests.
+- A manifest or GitOps sync that removes a rollback pin can start the failed image again. Check for `PinLost` and preserve the digest in your source of truth.
 - When the old images do not come up in time, look for `RollbackFailed` and check which pods are still down.
 - With `group-rollback: "false"`, or by default with `WATCHTOWER_ROLLBACK=false`, the controller leaves recovery to
   you. Check the message for `kubectl set image` commands or the saved digests when available.
@@ -108,26 +93,22 @@ new image or an explicit retry.
 | Event | On | When |
 | --- | --- | --- |
 | `UpdateAvailable` | member with a new image | The text mentions the group and any reason to report only. |
-| `Updating` | the first member | The group starts. Check for warnings about missing pulls. |
+| `Updating` | the first member | The group starts. |
 | `Updating`, `Updated` | each restarted member | Its restart and the result, with a way back when known. |
 | `UpdateFailed` | one member | Why the update ended. |
 | `UpdateRolledBack` | each recovered member | It runs the image of before again, held by a digest. |
 | `RollbackFailed` | affected member | The way back failed or took too long. |
 | `Skipped` | each member | `GroupInvalid`, `GroupWaits`, `NoWayBack` or `PinLost`, see [the codes](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated#reasons-and-codes). |
 
-The state annotation of each member has a part `g` with the phase of the update (`pull`, `tag`, `roll`, `back`), the digests of before and the result of the last update (`last`).
+The state annotation of each member has a part `g` with the group phase and progress. Check the first member for the start of the update and the individual members for their rollout results.
 
 ## Limits
 
 - Members are Deployments and DaemonSets of one namespace.
-- The pull before the restart is needed (`--pull-first`). On an older cluster, as above, the right on ephemeral containers and nodes with containerd are needed as well, as for [an update with IfNotPresent](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#an-update-with-ifnotpresent). Without them the group reports `GroupWaits` with `PullNeeded`. A container with `imagePullPolicy: Never` holds the group as well.
+- A container with `imagePullPolicy: Never` can hold the group. Check the selected containers and the update settings on every member.
 - Automatic rollback needs a previous registry digest for the images being changed. For `Always` the registry must
   still have the previous image. Check `NoWayBack` if a member cannot provide that evidence.
 - When the nodes run different images of one tag, the way back is the image that the controller applied last, if a pod runs it, and otherwise one of the others. All pods of the member get that one.
-- With `Always`, a pod takes the image that the tag names when it starts. A tag change during the update can cause
-  a mismatch and a rollback. With `IfNotPresent` and the working admission policy, new pods use the approved digest.
-- Without the policy, a new pod on a node where no member runs can find an older image under the tag and cause a
-  rollback. A DaemonSet covers only nodes it can run on. See
-  [limits](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits#limits-with-ifnotpresent).
-- Private images: the nodes need [a login for the DaemonSet](https://github.com/Paulus1337/Watchtower-K8s/wiki/Registries#private-images-on-every-node). When the controller uses pull containers, each member with a pod on that node tries its own pull secrets. Pods with different lists of pull secrets need separate checks, even within one member. On a node where a member has no pod, its image is pulled through a pod of another member, with the pull secrets of that pod. Give the members of a group the same pull secrets, or that pull does not finish and the group is not updated.
+- Watchtower pins the selected images in each member template. A later tag movement cannot change the image identified by a digest.
+- For private images, check each member's [registry credentials](https://github.com/Paulus1337/Watchtower-K8s/wiki/Registries#private-images-on-every-node). A successful lookup by the controller cannot confirm access for a pod on a different node.
 - A cooldown that is shorter than the time your publisher needs for all images of a release can split one release into two updates. The 10 minutes of step 1 cover a publisher that pushes them within minutes.

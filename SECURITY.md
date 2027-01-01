@@ -1,6 +1,6 @@
 # Security policy
 
-Watchtower-K8s runs inside your cluster with the right to patch workloads: with `install.yaml` in every namespace, also in those that it leaves alone such as `kube-system`, and with `install-namespaced.yaml` only in the namespaces you choose. That right is powerful: whoever controls the controller can change what all those workloads run. Security problems are therefore taken seriously.
+Watchtower-K8s runs inside your cluster with permission to patch workloads. The cluster-wide installation grants that permission in every namespace, including excluded namespaces such as `kube-system`. The namespaced installation limits it to selected namespaces. Anyone who controls the controller can change what those workloads run.
 
 ## Reporting a vulnerability
 
@@ -18,7 +18,7 @@ In scope:
 - A credential, token or secret that shows up in a log line, an Event, a metric, the state annotation or a notification.
 - A way for someone who can only edit workloads in one namespace to make the controller roll workloads in another namespace, read Secrets they cannot read themselves, or reach addresses inside the cluster or on the node.
 - An undocumented change to workload annotations, request labels or image fields, including an unexpected digest pin.
-- A pull container that runs code from the image or a rollout that bypasses a documented safeguard.
+- An unexpected helper pod, ephemeral container, direct edit of a workload pod, or rollout that bypasses a documented safeguard.
 - A StatefulSet pod eviction without both recovery opt-ins or without the documented safety checks.
 - A restart loop, or an update that is rolled although the rules of the documentation say it should wait or be skipped.
 - Problems in the published container image, its signature, its provenance or the release process.

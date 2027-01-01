@@ -2,19 +2,15 @@
 
 ### IfNotPresent or Always?
 
-Both are followed, with any tag, and neither needs a setting. With both the image field keeps the tag that you wrote, so both suit [kubectl apply, Helm and GitOps](https://github.com/Paulus1337/Watchtower-K8s/wiki/Helm-and-GitOps).
+Watchtower follows tags with either policy. When it updates an image, the template keeps the selected tag and adds the registry digest. Check how [Helm or GitOps](https://github.com/Paulus1337/Watchtower-K8s/wiki/Helm-and-GitOps) handles the new image field.
 
-- **`IfNotPresent`** lets a pod reuse an image on its node. Once the controller has approved an image on Kubernetes
-  1.36 or newer, [the policy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#the-admission-policy)
-  gives new pods that digest. Without it, updating a tag needs containerd and has [limits](#limits-with-ifnotpresent).
+- **`IfNotPresent`** lets a pod reuse the selected digest if the node has it. An unpinned tag can still identify an older image on a node. See [limits](#limits-with-ifnotpresent).
 - **`Always`** asks the registry at each start. For an unpinned tag, this can pick up an image still in its cooldown.
   It works with every supported runtime.
 
-A CronJob is not followed, so give it `Always`: with `IfNotPresent` a node keeps starting the image that it has for the tag, for as long as it keeps that image.
+CronJobs are off by default. For a moving tag, `Always` checks the registry when a container starts. With `IfNotPresent`, the node can keep using its cached image. [Opt in to CronJob updates](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#cronjobs) to pin images for future runs. Either pull policy stays in place. The digest selects the image even with `Always`.
 
-Consider `IfNotPresent` for a DNS server, registry or ingress that your nodes need to pull images. For failover on
-Kubernetes 1.36 or newer, the admission policy keeps the approved digest on a standby node. The node still needs
-the image in its cache or a working way to pull it.
+A DNS server, registry or ingress can be part of the path a node uses to fetch the image. Keep an independent path available while updating it. A standby node needs either the selected image or a working way to pull it.
 
 To switch an app, change the policy in your manifest or in the cluster, here for the container `web`:
 
@@ -59,8 +55,8 @@ What that costs:
 
 - Whoever can push that tag gets the [rights of the controller](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access) in your cluster.
 - Nobody tests the new version before the restart. Its signature is only checked when [a policy of your cluster](https://github.com/Paulus1337/Watchtower-K8s/wiki/Security-and-privacy#signatures-of-your-images) does that.
-- Following a tag updates only the image. [Update permissions first](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#update-watchtower-k8s-itself). Without ReplicaSet reads, version 0.4 cannot update Deployments, including its own.
-- When the new image does not start, nobody is left to report it. Look at the pod of the controller yourself after a release.
+- Following a tag updates only the image. [Update permissions first](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#update-watchtower-k8s-itself). By default version 0.4 needs ReplicaSet reads to update Deployments, including its own.
+- Both supplied Deployments use one replica and `Recreate`. If the new image never starts, no running controller remains to roll itself back. From outside the controller, restore a known-good release image by digest and check `kubectl rollout status -n watchtower-k8s deployment/watchtower-k8s`. Reverting to the same moving tag can fetch the same broken image.
 
 The namespaced install only follows itself when its own namespace, `watchtower-k8s`, is among `--namespaces` and has the Role and the RoleBinding of the manifest as well. With `--all=false` the Deployment of the controller needs `watchtower-k8s/enable: "true"`, like every other app. An install that was updated from version 0.2 with `kubectl set image` alone still has the annotation `watchtower-k8s/enable: "false"` there: remove it. To have the controller on a fixed version again, apply the manifest of a release, or write a version with its digest.
 
@@ -73,9 +69,7 @@ the verified digest, including `sha256:` and all 64 hex digits. Use your own ima
 kubectl set image -n default deployment/web "app=ghcr.io/example/app:stable@${digest:?Set digest first}"
 ```
 
-New pods request that exact image with either pull policy. The controller leaves this container alone. Other
-containers can still update. `DigestPinned` may appear only in the debug log. With a digest written by version
-0.1 or 0.2, also set `watchtower-k8s/enable: "false"` on the app until you have checked ownership of the pin.
+New pods request that exact image with either pull policy. A digest that you set yourself can show `DigestPinned` in the debug log. If the digest matches an existing controller pin, use `watchtower-k8s/enable: "false"` to freeze the whole workload. A pin that belongs to the controller can still be updated.
 
 Check the live pod image IDs. After an automatic rollback, `applied` in the
 [state annotation](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated) can name the failed
@@ -91,6 +85,18 @@ disable updates. Check that annotation too when you want the app to follow the t
 
 Yes, when each has its own namespaces. Do not let two of them, or another update tool, follow the same app. Keep each Deployment at 1 replica.
 
+### Why does a running controller report degraded coverage?
+
+The controller can keep checking other apps while one namespace or workload needs attention. Read the [summary](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated#read-the-scan-summary) and run [`--doctor`](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#check-controller-access). Missing patch permission or unverifiable Deployment ownership can limit an app to registry monitoring. A misplaced Watchtower label can cause a skip. A one-shot run with incomplete coverage exits with code 1.
+
+### Do I need Node and pod watch permissions?
+
+With `--platforms=auto`, a denied Node list leaves Watchtower monitoring tags without updating workloads. It checks access again on the next full scan. If you prefer to withhold this permission, supply all supported platforms, for example `--platforms=linux/amd64,linux/arm64`. The diagnostic command skips Node discovery with explicit platforms unless StatefulSet eviction is enabled. Eviction still requires a Node health check.
+
+If the API server returns 403 for a pod watch, active rollouts still get periodic checks every 60 seconds. A workload status event can trigger a read sooner. The separate 30-second fallback checks request labels when their watches are unavailable. Neither interval changes the registry scan schedule.
+
+If a Kubernetes Node list contains an unreadable or oversized item, Watchtower reports `incomplete node list`. It cannot verify all platforms from a partial response. Check the Node objects and run `--doctor` before retrying.
+
 ## During an update
 
 ### Is my app away during an update?
@@ -100,57 +106,35 @@ strategy starts a new pod before stopping the old one. `Recreate` stops the old 
 unavailable on each node during replacement. StatefulSets normally update one pod at a time. Kubernetes 1.37 and
 newer can allow several with `rollingUpdate.maxUnavailable` and 1.38 adds `Recreate`.
 
-[Pulling ahead](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull) can shorten the wait.
-Check `Updating` for nodes that missed the pull. A node may still need registry access when it starts the pod.
+A replacement pod may need to download the image before it becomes Ready. [Kubernetes handles this pull](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull) and its duration depends on image size, registry access and the node cache.
 
 ### What if the registry is down during an update?
 
-When the tag check fails, the controller keeps the last known image. A failed required pull can stop the update
-before a restart. An outage after those checks can still affect new pods. With `Always`, each start needs the
-registry. With `IfNotPresent`, a cached image can suffice. The node may need to verify access again, for example
-when the pod uses a different login from the one that pulled the image.
+When a tag check fails, Watchtower keeps the last known image. If the registry becomes unavailable after the template changes, a new pod can still fail to start. With `Always`, each start checks the registry. With `IfNotPresent`, a cached digest may suffice. Keep the previous image available in case you need to roll back.
 
 ## Limits with IfNotPresent
 
-These limits apply to an unpinned tag until the controller approves a digest and the admission policy applies it
-to new pods. That needs Kubernetes 1.36 or newer. With the namespaced install, ask an administrator to add
-[the policy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#the-admission-policy). See how
-[the update works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#an-update-with-ifnotpresent).
-
-There the image field keeps its tag, and every node decides for itself which image that tag is. The controller moves the tag on the nodes that run the app. Where one of the limits matters for an app, give that app `imagePullPolicy: Always`, or write a digest behind its tag.
+The [updated image field](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#an-update-with-ifnotpresent) contains the selected digest. A fresh pod can reuse an existing copy of that digest with `IfNotPresent`. It cannot satisfy a digest pin with a different image under the same tag. The original, unpinned tag can still use the node cache before the first update or if you remove the pin.
 
 ### Several nodes and IfNotPresent
 
-A pod that starts on a node that had no pod of the app at the last update starts what that node has under the tag. That can be an older image, after an upgrade from version 0.1 or 0.2 even the one from before those versions, because they never moved the tag of a node. A node that has nothing under the tag pulls what the tag names at that moment. The controller repairs an older image once, in its next run: the nodes that have pods now pull the tag, and the app is restarted. Right after an update it also names the pods in an `UpdateUnverified` message. If it happens again with the same image, it is repaired at most once a week. For an app whose pods often move to other nodes, use `Always`.
+Kubernetes chooses where pods run. A new node must be able to pull the selected digest for its platform. Check node network access, the platform list and registry credentials if a pod cannot start. Watchtower does not populate standby nodes.
 
 ### Two apps with the same image and tag
 
-Two apps using the same unpinned tag on a node can share a cached image. If one moves the tag, a new pod of the
-other can get that image too, even with updates disabled, monitor-only or a longer cooldown. A working admission
-policy protects containers with an approved digest. To keep a particular version yourself,
-[pin the digest](#how-do-i-freeze-an-app).
+Unpinned templates can share a cached image on the same node. Pin the desired digest to keep one app independent of tag changes. Controller-managed pins apply to the selected regular and init containers.
 
 ### Only a digest goes back
 
-On a node that has the new image under the tag, `kubectl rollout undo`, `kubectl apply` with an older manifest and `helm rollback` cannot bring the old image back by tag alone. Use [the command in the message](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#going-back-to-the-old-version) to add the old digest. An automatic rollback also uses the old digest, in `watchtower-k8s/approved` where the admission policy applies or behind the tag otherwise. With `Always` the registry must still have that image. With `IfNotPresent` the node may have it cached. The controller may still need the registry to verify a platform or configuration ID.
+Restoring a previous tag without its digest cannot guarantee the previous image. Keep the previous digest available in the registry.
 
 ### After a failed update
 
-After a tag pull, a node may have the failed image under the tag. A container that restarts can pick it up.
-Check for `UpdateRolledBack` or `RollbackFailed`. If the previous image is known and automatic recovery is
-unavailable, use the command in the message.
-[StatefulSet recovery](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#statefulset-recovery)
-requires an explicit opt-in.
-
-### The tag moves before the restart
-
-The tag on a node also stays moved when no restart follows: the tag moved on in the registry meanwhile, a node got another image than the registry names (`NodeTag`), or the pull was not done in time. A container that restarts by itself on that node starts the image that was pulled. A pull of a tag that was not finished goes on and brings what the tag names then: the `UpdateFailed` message names its pods, and deleting them ends further tries. Before Kubernetes 1.38 a pull that runs at that moment, or waits in the queue of its node, is still done: the pod stays in `Terminating` until then, and the tag moves. A node that is away with such a pull holds the update of its app back until it returns or you delete that pod.
+Check the workload Events, pod image IDs and [rollback status](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#going-back-to-the-old-version). An external sync that removes the restored digest can bring back the failed image.
 
 ### Nodes with CRI-O or the Docker runtime
 
-`kubectl get nodes -o wide` shows the runtime. Without a working admission policy, the controller relies on
-containerd to move the cached tag and reports `PullNeeded` on CRI-O or the Docker runtime for `IfNotPresent`.
-Use `Always` or, on Kubernetes 1.36 and newer, install the admission policy for exact digests.
+Watchtower uses Kubernetes image fields. It needs no runtime socket and does not change a node's cached tags. Check that the runtime supports the selected image and that the node can reach the registry.
 
 ## Images and tags
 
@@ -161,8 +145,7 @@ Then nothing ever happens. Many projects never change a tag such as `1.27.3`; us
 ### Do old images fill up my nodes?
 
 The kubelet manages the image cache. By default it starts collecting unused images at 85% disk usage and aims
-for 80%. Your nodes can use different thresholds. Disk pressure can remove images sooner. A pull container can
-keep an image in use until its pod is replaced. Watchtower leaves cleanup to
+for 80%. Your nodes can use different thresholds. Disk pressure can remove images sooner. Watchtower leaves cleanup to
 [the kubelet](https://kubernetes.io/docs/concepts/architecture/garbage-collection/#containers-images).
 
 To keep less, let the kubelet also delete every image that was not used for a week. That is a setting of the node, in the [configuration of the kubelet](https://kubernetes.io/docs/tasks/administer-cluster/kubelet-config-file/):
@@ -188,7 +171,7 @@ One exception: an image that you loaded yourself on k3s (folder `agent/images`) 
 For example with `ctr image import`. The controller compares them with the image that the registry has under the same tag:
 
 - The same image is current. Another one counts as older: at the first look it is reported and replaced after the cooldown, also when you built it yourself.
-- One that you load after the first look stays until the tag moves. With `IfNotPresent` there is one exception: when the registry knows it as an older image, the controller repairs it like [a pod on another node](#several-nodes-and-ifnotpresent): the nodes pull the tag again. One with a digest that no registry knows (next point) is replaced that way at most once after each update.
+- One that you load after the first look stays until the tag moves. With `IfNotPresent` there is one exception: when the registry knows it as an older image, the controller repairs it like [a pod on another node](#several-nodes-and-ifnotpresent): Watchtower pins the current digest in the template. One with a digest that no registry knows (next point) is replaced that way at most once after each update.
 - Some nodes (k3s with its folder `agent/images`, Docker 29, CRI-O) give a loaded image a digest that no registry knows: at the first look it is replaced once by the one from the registry, also when it is the same.
 - An image that a node shows under another name, for example after `kind load`, cannot be compared: it counts as current until the tag moves.
 
@@ -219,14 +202,7 @@ A pull-through registry that answers without a login works as well: point `--reg
 
 ### My nodes use a mirror
 
-When a registry mirror is behind, a pod with `Always` can start the old image and the update can end as
-`UpdateUnverified`. With `IfNotPresent` and a working admission policy, nodes request the approved digest. A mirror
-without that digest can still fail the pull. Without the policy, a different image from the tag pull can hold the
-update with `NodeTag`. Point `--registry-endpoints` to the same mirror so the controller sees what the nodes see.
-
-If an admission webhook rewrites the registry in app pods, check that it also covers image volumes and pull
-containers. If those cannot reach the registry, `--pull-first=false` skips the pull for single apps. Without a
-working admission policy that leaves `IfNotPresent` with `PullNeeded`. Groups need the pull enabled.
+Point `--registry-endpoints` to the same mirror so the controller sees what the nodes see. The mirror must serve the selected digest for each platform. If a webhook rewrites the registry in new pods, check that it preserves the digest in both regular and init containers. A missing digest can block the rollout.
 
 ### My cluster has only IPv6
 
@@ -243,33 +219,15 @@ Such as a Raspberry Pi. When its clock is behind at the start and is set right l
 
 ### Which Kubernetes versions work?
 
-Kubernetes 1.32 to 1.38, and nothing that 1.38 removes or warns about. Kubernetes before 1.32 is not supported: the controller does not check the version and blocks nothing, but what it does there goes from unstable to not working. Use the newest patch version of your Kubernetes: several patch versions of 1.32 to 1.37 have bugs of their own that keep a pod with a good image from starting. Before you go to 1.36, correct IP addresses with leading zeros (`010.0.0.5`) or written like `::ffff:1.2.3.4` in `hostAliases` and `dnsConfig.nameservers` of your apps: from 1.36 on the API server refuses every change of such a Deployment or DaemonSet, also an update ([`patch refused`](https://github.com/Paulus1337/Watchtower-K8s/wiki/Why-was-my-app-not-updated#the-log-line-patch-refused)). Two features use a part of Kubernetes that came after 1.32. Where your cluster does not have it, the controller does what version 0.3 did, and says so once in its log:
+The 0.4 development target is Kubernetes 1.32 through 1.38. The minimum is 1.32. `--doctor` reports an unsupported version on older releases. Image pins work through normal Kubernetes workload templates. Only the compatibility policy for older `watchtower-k8s/approved` records requires Kubernetes 1.36 or newer.
 
-| Feature | Needs | Without it |
-| --- | --- | --- |
-| [The new image on every node that the app may use](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull), before anything is restarted | Kubernetes 1.36, for apps with `Always` 1.35, and containerd 2.1 or CRI-O 1.31 | The nodes that run the app pull it. |
-| [Exactly the approved image in every pod](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#an-update-with-ifnotpresent) with `IfNotPresent` | Kubernetes 1.36 and a working admission policy | With containerd the nodes running the app can pull the tag, with [limits](#limits-with-ifnotpresent). |
-| Everything else | Kubernetes 1.32 | |
+Deployment checks use `apps/v1` on all supported versions from Kubernetes 1.32 onward. By default they require `get` on
+`replicasets.apps`. The [limited fallback](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#replicaset-access) applies only to a forbidden read for ungrouped Deployments with a nonempty selector using `IfNotPresent` or `Always`. [Update permissions before changing the image](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#update-watchtower-k8s-itself).
 
-Deployment checks use `apps/v1` on all supported versions from Kubernetes 1.32 onward. They require `get` on
-`replicasets.apps` even when using the older pull method. [Update permissions before changing the image](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#update-watchtower-k8s-itself).
-
-Earlier checks, separate from verification of a new release, included the following.
-
-- On Kubernetes 1.38: all end-to-end tests, with the real API server and kube-controller-manager and with simulated nodes.
-- On 1.37 and 1.25, in the same way: all of them but those that need a newer Kubernetes, four on 1.37 and seven on 1.25.
-- On 1.36: the hard cases, on one real node with containerd 2.2.
-- On that real node, a pull container moved the cached tag with containerd. The fallback relies on this behavior.
-- On 1.37 and 1.38: the hard cases too, each on one real node with containerd 2.3.
-- Those checks did not cover a real node older than 1.36 or Kubernetes 1.26 to 1.35.
-
-From 1.38 on, an administrator can switch ephemeral containers off in the API server (`--disable-pod-subresources`).
-That can prevent fallback pulls and checks of the app's pull secrets. Look for `pull refused`. A single app with
-`Always` may still update without a pull. With `IfNotPresent` and no working admission policy, expect `PullNeeded`.
-Check [DNS servers](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#dns-servers) for exceptions.
+Earlier release checks used both simulated and real nodes. Those results do not verify the current development tree. Check the release notes for your specific build.
 
 The certificate of the API server and that of its CA must have an RSA, ECDSA (P-256 or P-384) or Ed25519 key. A cluster that kubeadm 1.38 made with ML-DSA keys is not supported yet. Where `--tls-curve-preferences` of the API server (Kubernetes 1.36 and newer) limits the key exchange, it must allow X25519, P-256 or P-384.
 
 ### Windows nodes
 
-They are not tested. Pods with `spec.os.name: windows` refuse the security settings of the pull container. So apps with `Always` are updated without the pull before, and apps with `IfNotPresent` are not updated (`PullNeeded`) before Kubernetes 1.36. A pod on a Windows node that does not name its OS gets the pull container, and there the [protection of `/proc`](https://github.com/Paulus1337/Watchtower-K8s/wiki/Security-and-privacy#what-it-puts-into-your-pods) is missing: name the OS in such pods.
+Windows nodes are untested. The controller manifests select Linux nodes on amd64 or arm64. Verify platform support for every workload image separately.

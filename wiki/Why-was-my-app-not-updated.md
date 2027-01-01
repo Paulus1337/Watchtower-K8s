@@ -9,13 +9,44 @@ namespace, selector, exclusions, `watchtower-k8s/enable` and `--dry-run`. Look f
 a pod that has never started, adopted pods from a deleted Deployment, a failed first check or a refused write.
 Check [size limits](https://github.com/Paulus1337/Watchtower-K8s/wiki/Security-and-privacy#limits-you-should-know).
 
+## When Watchtower cannot read workloads
+
+If the log says `run failed` with `error=forbidden`, Kubernetes denied workload listing (403). Watchtower cannot monitor images, update workloads or roll them back in that scan. The process stays live but unready. It retries automatically. A single `--run-once` scan exits with code 1. Configured OTLP export can still report a failed scan.
+
+Run [`--doctor`](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#check-controller-access). Check that the ServiceAccount can list Deployments, DaemonSets and StatefulSets in the selected scope. If it has access to only a few namespaces, set `WATCHTOWER_NAMESPACES` to those namespaces. A cluster-wide list requires cluster-wide access.
+
+- `namespace not read` means the controller skipped that namespace and can continue in the others.
+- `error=unauthorized` means Kubernetes rejected authentication (401). Check the ServiceAccount token and its mount before changing permissions.
+- Missing patch access still allows [monitoring with read access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#patch-permissions).
+
+## Read the scan summary
+
+Look for `msg=summary` in the controller log after a full scan. Run [`--doctor`](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#check-controller-access) separately with the controller's settings to investigate missing permissions. The last five fields describe workload coverage. The earlier status counts describe containers.
+
+| Field | How to read it |
+| --- | --- |
+| `discovered` | Workloads returned by discovery before local exclusions and opt-outs. Only workloads the API returned can be counted. |
+| `monitored` | Distinct workloads evaluated or checked in degraded monitoring mode. |
+| `updateable` | Monitored workloads eligible for an update under the current settings and checks. The cooldown, window, rollout capacity and admission decision can still delay or block an update. |
+| `skipped` | Discovered workloads outside the monitored count. This includes deliberate exclusions. |
+| `degraded` | `true` means coverage was incomplete. Look for `namespace not read`, `namespace stopped`, `CronJobs not listed` or `msg=degraded` and check its `error` field. |
+
+For example, `discovered=1 monitored=1 updateable=0 skipped=0 degraded=true` can mean a registry digest was read but Watchtower could not confirm the Deployment's pod ownership.
+
+- `mode=skipped` identifies [invalid workload settings](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#invalid-workload-settings). Correct the key, location or value. A workload above the size limits or missing its template also reports `mode=skipped` when its identity is readable. A controller configuration error instead stops startup with exit code 2.
+- `mode=monitor-only` means a permission or ownership check blocked updates. Watchtower can still look up eligible tags using controller credentials. `image monitored` reports `unverified` for a resolved tag or `failed` for a failed lookup. It leaves the workload untouched. A blocked group member prevents the group update. Update now cannot override this restriction.
+- `workload patch not granted` or `cannot review patch permission` calls for a [grant check](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#patch-permissions). Use `--try-patch` only when you expect a named grant. If a patch returns 403, check its binding and admission rules.
+- `platform discovery forbidden` means the automatic Node list was denied. Grant `list` on Nodes or configure all workload platforms. Watchtower retries discovery on the next full scan.
+- A forbidden group witness read holds every member. Check access to the witness workload, its pods and any owning ReplicaSets.
+- `pod watch forbidden` reports HTTP 403 and the namespace. Grant `watch` on pods there for immediate notifications. Until then, active rollouts still get a read every 60 seconds and workload events can wake them sooner. Keep `list` on pods.
+
 ### The log line `pods not listed`
 
 Read the `error` field. Check permission to list pods in the app namespace. For a Deployment, also check
 the following.
 
 - If Kubernetes reports `forbidden` for `replicasets.apps`, [check ReplicaSet access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#check-it-yourself).
-  An image-only upgrade leaves the old permissions in place. Apply the updated Role or ClusterRole.
+  An image-only upgrade leaves the old permissions in place. Apply the updated Role or ClusterRole. A 403 can also appear as `ReplicaSets get forbidden, Deployment ownership unverified`. Read the [limits of assumed ownership](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#replicaset-access) before considering `--assume-replicasets`.
 - For `cannot verify the ReplicaSet or its Deployment owner`, inspect the pod's and ReplicaSet's controller
   references. The pod's controller UID must equal the ReplicaSet UID, and the ReplicaSet's controller UID must
   equal the Deployment UID. A recreated object can have the same name and a different UID. Wait for Kubernetes
@@ -48,10 +79,10 @@ It still respects your digest pins, excluded apps, dry runs and rollout safety c
 | `pending` | A new image was found and waits. The reason says for what. |
 | `available` | A new image was found, but this app is only reported. |
 | `held` | The reason says what prevents an update. For example, `DigestPinned` needs you to remove your digest. After automatic rollback, wait for a new image or request one retry. |
-| `pulling` | The new image is being pulled on the nodes. Nothing was restarted yet. |
+| `pulling` | Watchtower is checking the image and preparing the update or repair. The kubelet pulls the approved digest when the workload pod starts. Watchtower creates no helper pods. |
 | `rolling` | Pods are being replaced. With `RolledBack` the controller is checking recovery. Look for `UpdateRolledBack` or `RollbackFailed`. |
 | `failed` | The rollout failed. Check the new pods and Events. A delayed rollback can still start. A late successful rollout can clear the failure. See [how rollback works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#what-starts-the-next-check) and [StatefulSet recovery](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#statefulset-recovery). |
-| `unverified` | The rollout finished, but not every pod is known to run the new image, or somebody else changed the app meanwhile. The `UpdateUnverified` message says which pods or containers. With `IfNotPresent` a pod that started another image is repaired once, also one whose image the registry does not know any more. When all pods report the new image later, the status becomes `current` by itself. |
+| `unverified` | The intended image could not be confirmed on the pods, ownership was unverified, or a CronJob is waiting for its matching Job result. Review the log and workload status. |
 
 ## Reasons and codes
 
@@ -62,11 +93,11 @@ only in the debug log. For a failed update also check `UpdateFailed`, `UpdateRol
 | --- | --- | --- |
 | `Cooldown` | The new image is not old enough yet, or the [update window](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#an-update-window) of the app is not open. The `UpdateAvailable` message has the time. Or it waits for another container of the app, because all go out together. | Wait, or set a shorter `watchtower-k8s/cooldown`. |
 | `RolloutLimit` | The app is queued. Kubernetes reports an earlier generation or all rollout slots are taken. | Compare `status.observedGeneration` with `metadata.generation`. Watchtower waits for the current generation. Raise `--max-rollouts` only if you want more simultaneous updates. |
-| `Retry` | This image could not be pulled, the pull of its tag was not done in time, or the cluster refused the update, for example because [an admission policy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Security-and-privacy#signatures-of-your-images) wants a signature that the image does not have. | Look at the `UpdateFailed` message. It comes once for each image. The image is tried again every day; when that fails again, only the log says so, with `--log-level=debug`. An app with `IfNotPresent` is tried once a week after the first week where [the admission policy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#the-admission-policy) does not work. |
-| `Repair` | With `IfNotPresent` a node started an older image or your manifest removed a digest written by version 0.1 or 0.2. The controller restarts the app with its approved image. If another container updates at the same time and fails, the repaired container keeps its approved image. | Nothing. [Several nodes and IfNotPresent](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits#several-nodes-and-ifnotpresent) says how often. |
-| `PullNeeded` | A container with `IfNotPresent` has a new image or needs a repair. [The admission policy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#the-admission-policy) does not work in this cluster (it needs Kubernetes 1.36 or newer), and its nodes cannot be made to pull the tag either: the pull is switched off (`--pull-first=false`), the cluster refuses the pull container (for example without the right on ephemeral containers), or a node of the app runs CRI-O or the Docker runtime. This container is not updated. The other containers of the app still are, and their restart starts this one again with the image that its node has under the tag. | Apply the whole manifest of the release on Kubernetes 1.36 or newer. Or allow the pull, see [Minimal access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access). Or set `imagePullPolicy: Always` for the app. |
-| `NodeTag` | Only where the admission policy does not work: a node pulled the tag and got another image than the registry names, for example through a mirror that is behind. Nothing was restarted, and the other containers of the app wait as well. It is tried again once a night, and after a week once a week. The first `UpdateFailed` message has the pods and the digest; a later try that fails is only in the log, with `--log-level=debug`. | Look at the registry mirror of the nodes, see [My nodes use a mirror](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits#my-nodes-use-a-mirror), or set `imagePullPolicy: Always` for the app. |
-| `RolledBack` | An update was taken back. A controller pin can be in the image field or in `watchtower-k8s/approved`. With only a tag, a new pod can still get the failed image. | Wait for a new image or use [Update now](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#update-now) for one retry after automatic rollback. Your own digest pins remain in place. |
+| `Retry` | Kubernetes refused a previous update or the rollout failed. | Read `UpdateFailed` and check [admission](https://github.com/Paulus1337/Watchtower-K8s/wiki/Security-and-privacy#signatures-of-your-images), node access and the selected digest. |
+| `Repair` | The observed image differs from the intended one. | Compare the template and pod image IDs. Check for another reconciler removing the pin. |
+| `PullNeeded` | An earlier build required a separate pull before updating the template. | Review the installed version and use the matching manifest. Current template pins need no helper permissions. |
+| `NodeTag` | An earlier build found a cached tag different from the registry result. | Check your mirror and registry. A digest pin identifies the selected image even if a cached tag differs. |
+| `RolledBack` | An update was taken back. | Keep the previous digest in the template. Wait for a new candidate or use one deliberate [retry](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#update-now) on a supported workload. |
 | `Recalled` | You went back over several updates at once, and the registry has not answered since. | Nothing. When it answers, the image that the tag points to then counts as the one that you went back from. |
 | `NamespaceHalted` | An update of another app in this namespace failed. | Repair that app, or wait a day. |
 | `NotSettled` | A rollout that Watchtower-K8s did not start is not finished. Reported after 3 runs in a row. | Look at the pods; that rollout has to finish. Only a Deployment gives up by itself, after its `progressDeadlineSeconds` (10 minutes by default), and is then updated again. A Deployment that went back to an earlier pod template and hangs there is not waited for either: Kubernetes sets no deadline for such a rollout. |
@@ -93,7 +124,7 @@ only in the debug log. For a failed update also check `UpdateFailed`, `UpdateRol
 | `GroupInvalid` | A [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) has inconsistent or invalid settings, a missing or excluded member, a duplicate entry or a witness that is also a member. | Put the same group annotations on each member. Check the names and namespace. |
 | `GroupWaits` | The group has new images, but a member or a witness is not available as wanted, or a member cannot be updated now. The text in brackets says which one and why. | Repair that app. The group starts by itself. |
 | `NoWayBack` | A group member lacks a previous digest, or the registry no longer serves the previous image needed with `Always`. Automatic rollback needs a way back. | Check the pod image IDs and registry access. Restore the previous image in the registry if it was removed. |
-| `PinLost` | What held an app or a group on its old images after a failed update is gone: a manifest or a tool took the digest or the annotation `watchtower-k8s/approved` out, or for a group the admission policy no longer works. The pods start the image that failed, and nothing goes back a second time. For a single app it is reported once. | Write the digest in your manifest too, until there is a newer image. |
+| `PinLost` | A rollback pin was removed. | Check the live image fields and reconcile them with your manifests before the failed image can return. |
 | `CheckFailed:<class>` | The registry could not be asked. The state is kept and the check comes again in the next run. Reported after 3 runs in a row. | See [the next table](#when-the-registry-cannot-be-asked). The `lookup` line in the log has the cause. |
 
 Codes that are your own decision (`DigestPinned`, `Owned`, `PullPolicy`, `ScaledToZero`) are only in the log with `--log-level=debug`, unless the app has the annotation `watchtower-k8s/enable: "true"`. The Deployment of the controller itself is such a case: the manifests of a release pin its image by digest. `DigestPinned` is also reported when you write a digest on a container that the controller followed until then. Three codes need nothing and are only in that log as well: `NotRunning`, `ImageIDUnknown` (a pod reports no usable digest, so the digest of the tag is taken as running) and `AlreadyCurrent` (the pods run the new image already).

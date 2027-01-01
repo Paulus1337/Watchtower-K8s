@@ -2,6 +2,7 @@
 
 - [Install, update, uninstall](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install)
 - [Environment variables](https://github.com/Paulus1337/Watchtower-K8s/wiki/Environment-variables)
+- [Dashboard example](https://github.com/Paulus1337/Watchtower-K8s/wiki/Dashboard)
 - [Minimal access](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access)
 - [How it works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works)
 - [Apps that belong together](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups)

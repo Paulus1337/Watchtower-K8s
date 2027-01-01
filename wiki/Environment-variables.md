@@ -31,6 +31,7 @@ spec:
 | report available images by default and allow one-time requests or app overrides | `WATCHTOWER_MONITOR_ONLY=true` |
 | require health probes unless the app opts in explicitly | `WATCHTOWER_REQUIRE_PROBES=true` |
 | update StatefulSets too | `WATCHTOWER_STATEFULSETS=true`, after [a backup](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#the-first-day) |
+| manage images for future scheduled runs | `WATCHTOWER_CRONJOBS=true` with [CronJob permissions](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#optional-cronjob-access) |
 | schedule ordinary updates at night | `WATCHTOWER_WINDOW=22:00-06:00` and your time zone, `TZ=Europe/Amsterdam` |
 | wait longer before a new image is used, or not at all | `WATCHTOWER_COOLDOWN=72h`, `WATCHTOWER_COOLDOWN=0` |
 | look for new images more often | `WATCHTOWER_INTERVAL=15m` |
@@ -40,6 +41,8 @@ spec:
 | get a message when a run has news | `WATCHTOWER_NOTIFY_URL` [from a Secret](#from-a-secret), see [Webhook](https://github.com/Paulus1337/Watchtower-K8s/wiki/Notifications-and-metrics#webhook) |
 | see at once that the messages arrive | `WATCHTOWER_NOTIFY_START=true` |
 | follow images of a private registry | `WATCHTOWER_AUTH` [from a Secret](#from-a-secret), or the other ways in [Registries](https://github.com/Paulus1337/Watchtower-K8s/wiki/Registries) |
+| set the platforms for ordinary scans without listing Nodes | `WATCHTOWER_PLATFORMS=linux/amd64,linux/arm64` for a cluster using both platforms |
+| use a Role that grants patch only for specific workload names | `WATCHTOWER_TRY_PATCH=true` after [checking the named grant](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#patch-permissions) |
 | see more in the log | `WATCHTOWER_LOG_LEVEL=debug` |
 
 ## From a Secret
@@ -89,6 +92,7 @@ The Flag column shows which settings also accept a command-line flag. The flag w
 | Variable | Flag | Default | Meaning |
 | --- | --- | --- | --- |
 | `WATCHTOWER_ALL` | `--all` | `true` | Follow every app that is not annotated `enable: "false"`. With `--all=false` only apps with `enable: "true"` are followed. |
+| `WATCHTOWER_CRONJOBS` | `--cronjobs` | `false` | Follow regular and init containers in CronJob templates. Updates and rollback affect future runs only. Existing Jobs keep their original templates. Requires [separate permissions](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#optional-cronjob-access). |
 | `WATCHTOWER_REQUIRE_PROBES` | `--require-probes` | `false` | Update an app only when each of its followed containers has a `readinessProbe` or a `startupProbe` (new in 0.4). An app without one is only reported, and the message says what to do: add a probe, or say yes for that app with `enable: "true"`. Kubernetes does the checking while the app restarts; this only asks that the app has told it how. Init containers that end need none. |
 | `WATCHTOWER_STATEFULSET_RECOVERY` | `--statefulset-recovery` | `off` | Set to `evict` only for downgrade-safe StatefulSets with a backup. Also requires the [per-app opt-in and separate permissions](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#statefulset-recovery). |
 | `WATCHTOWER_ROLLBACK` | `--rollback` | `true` | A Deployment or DaemonSet can [go back automatically](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#how-an-update-goes) after a failed update. A recovered Ready pod keeps running. A delayed rollback waits for a rollout slot. A StatefulSet normally gets a manual recovery command. Turning rollback off also disables opt-in StatefulSet recovery. With `Always` the registry must still have the old image. The annotation `watchtower-k8s/rollback` decides for one app. A group follows this switch unless it sets `watchtower-k8s/group-rollback`. |
@@ -96,9 +100,11 @@ The Flag column shows which settings also accept a command-line flag. The flag w
 | `WATCHTOWER_NAMESPACES` | `--namespaces` | empty | Look only in these namespaces. Empty means all. A name in which no app is found is logged once as `namespace without apps`. |
 | `WATCHTOWER_SYSTEM_NAMESPACES` | `--system-namespaces` | `false` | Follow the core apps in `kube-system`, `kube-public` and `kube-node-lease` too, see [Questions and limits](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits#can-it-update-the-core-apps-of-the-cluster). Not used when `--namespaces` is set. |
 | `WATCHTOWER_EXCLUDE_NAMESPACES` | `--exclude-namespaces` | `kube-system,kube-public,kube-node-lease` | Leave these namespaces out as well: a value of your own is added to these three. With `--system-namespaces` only your own are left out. Not used when `--namespaces` is set. |
-| `WATCHTOWER_SELECTOR` | `--selector` | empty | Follow only the apps whose labels fit this selector, written as for `kubectl get -l`: `team=web`, `tier in (web, api)`, `!legacy`. The API server does the choosing, so its whole language works, and a selector that it does not take stops the start with its words. It is about the labels of the Deployment, StatefulSet or DaemonSet itself, not about those of its pods. Give the label to every member of a [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups), and to the Deployment of Watchtower-K8s when it shall keep updating itself. With a selector `namespace without apps` and `app not found` are not logged. New in 0.4. |
+| `WATCHTOWER_SELECTOR` | `--selector` | empty | Follow only the apps whose labels fit this selector, written as for `kubectl get -l`: `team=web`, `tier in (web, api)`, `!legacy`. The API server does the choosing, so its whole language works, and a selector that it does not take stops the start with its words. The selector matches labels on the Deployment, StatefulSet, DaemonSet or enabled CronJob itself. Give the label to every member of a [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups), and to the Deployment of Watchtower-K8s when it shall keep updating itself. With a selector `namespace without apps` and `app not found` are not logged. New in 0.4. |
 | `WATCHTOWER_EXCLUDE_APPS` | `--exclude-apps` | empty | Leave these apps alone, as if each had the annotation `enable: "false"`: a list of `namespace/name`, such as `shop/db,media/plex`. It is for an app that you cannot or may not annotate, and it wins over an `enable: "true"` on the app. A name that fits no app is logged once as `app not found`. New in 0.4. |
 | `WATCHTOWER_MONITOR_ONLY` | `--monitor-only` | `false` | Report new images by default. [Update now](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#update-now) permits one update. An app with the annotation `watchtower-k8s/monitor-only: "false"` is updated all the same. |
+| `WATCHTOWER_TRY_PATCH` | `--try-patch` | `false` | Skip the broad patch permission review for [grants limited to named apps](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#patch-permissions). Kubernetes still authorizes each patch and can refuse it. |
+| `WATCHTOWER_ASSUME_REPLICASETS` | `--assume-replicasets` | `false` | [Assume ownership](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#replicaset-access) only after a ReplicaSet read returns 403. Limited to ungrouped Deployments with a nonempty selector. Both `IfNotPresent` and `Always` work. No pod pull secrets in this mode. |
 | `WATCHTOWER_DRY_RUN` | `--dry-run` | `false` | Change nothing in the cluster and send nothing: no annotation, rollout, Event, webhook or OTLP export. No annotation of an app overrules it. The log says what would be updated, and the `summary` line after it counts such an app as `current`. |
 
 ### When and how
@@ -106,19 +112,18 @@ The Flag column shows which settings also accept a command-line flag. The flag w
 | Variable | Flag | Default | Meaning |
 | --- | --- | --- | --- |
 | `WATCHTOWER_INTERVAL` | `--interval` | `1h` | Time between registry scans, `1m` to `8760h`. Up to 10% is added at random. Registry notifications can request a check between scans. Workload and pod status changes can trigger [earlier rollout checks](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#what-starts-the-next-check). |
-| `WATCHTOWER_RUN_ONCE` | `--run-once` | `false` | Do one run, finish its updates and exit. |
+| `WATCHTOWER_RUN_ONCE` | `--run-once` | `false` | Scan once, follow active updates and exit. [Exit code 1](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#exit-codes) includes degraded coverage and unfinished work at the run deadline. |
 | `WATCHTOWER_COOLDOWN` | `--cooldown` | `24h` | How long a new image waits before it is used, `0` to `720h`. |
 | `WATCHTOWER_WINDOW` | `--window` | empty | An [update window](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#an-update-window) for every app that has no `watchtower-k8s/window` of its own, such as `22:00-06:00` (new in 0.4). Empty: at any time. |
-| `WATCHTOWER_PULL_FIRST` | `--pull-first` | `true` | Have [the nodes pull the new image](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-pull) before anything is restarted. With `false`, apps are restarted without that pull and DNS servers are only reported. Apps with `IfNotPresent` are then updated only where [the admission policy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Minimal-access#the-admission-policy) works, on Kubernetes 1.36 and newer; elsewhere they are not (`PullNeeded`). |
 | `WATCHTOWER_MAX_ROLLOUTS` | `--max-rollouts` | `1` | How many apps may be updated at the same time by this controller process, 1 to 100. |
-| `WATCHTOWER_ROLLOUT_TIMEOUT` | `--rollout-timeout` | `30m` | Report an update as failed after this time, `1m` to `8760h`. The pull before it gets at least 10 minutes, and large apps get more, see [How it works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#the-steps-in-detail). |
-| `WATCHTOWER_PLATFORMS` | `--platforms` | `auto` | `auto` reads the platforms from the nodes. Or a list such as `linux/amd64,linux/arm64`: use one when all nodes of a platform are away at times. |
+| `WATCHTOWER_ROLLOUT_TIMEOUT` | `--rollout-timeout` | `30m` | Report an unfinished rollout after this time, from `1m` to `8760h`. See [How it works](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#how-an-update-goes). |
+| `WATCHTOWER_PLATFORMS` | `--platforms` | `auto` | Use `auto` to discover platforms from Nodes. If access is denied, Watchtower monitors tags and retries discovery on each full scan. Updates wait until discovery succeeds. A list such as `linux/amd64,linux/arm64` skips Node discovery during ordinary scans. Include every platform your apps may use. StatefulSet eviction still needs a Node health check. |
 
 ### Registries and logins
 
 | Variable | Flag | Default | Meaning |
 | --- | --- | --- | --- |
-| `WATCHTOWER_PULL_SECRETS` | `--pull-secrets` | `false` | Use the image pull secrets of the pods of followed apps. |
+| `WATCHTOWER_PULL_SECRETS` | `--pull-secrets` | `false` | Read [named pull secrets](https://github.com/Paulus1337/Watchtower-K8s/wiki/Registries#pull-secrets) from verified workload pods. CronJob checks use the controller registry login. |
 | `WATCHTOWER_AUTH_FILE` | `--auth-file` | empty | A file in the docker config format with registry credentials. Or give the content itself in `WATCHTOWER_AUTH`. |
 | `WATCHTOWER_AUTH` | none | empty | The registry credentials themselves, in the docker config format, [from a Secret](#from-a-secret). Use this or the file, not both. New in 0.4. |
 | `WATCHTOWER_CA_FILE` | `--ca-file` | empty | A PEM file with extra CA certificates for registries, the webhook and OTLP collectors. Or give the content itself in `WATCHTOWER_CA`. |
@@ -163,6 +168,8 @@ These have no flag and are new in 0.4:
 | --- | --- |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | [The proxy](https://github.com/Paulus1337/Watchtower-K8s/wiki/Questions-and-limits#my-cluster-reaches-the-internet-only-through-a-proxy) for registries, the webhook and OTLP collectors, never for the Kubernetes API. |
 | `TZ` | Your time zone, such as `Europe/Amsterdam`, for [update windows](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#an-update-window). Default: UTC. The times in the log and in messages are always UTC. |
+
+Run [`--doctor`](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#check-controller-access) in the controller container to check access. This command has no environment variable.
 
 ## Values and mistakes
 

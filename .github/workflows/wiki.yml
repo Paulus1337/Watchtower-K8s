@@ -38,6 +38,8 @@ jobs:
           git clone --quiet --depth=1 "https://github.com/$GH_REPO.wiki.git" pages
           rm -f pages/*.md
           cp wiki/*.md pages/
+          mkdir -p pages/images
+          cp wiki/images/*.png pages/images/
           cd pages
           git add --all
           git diff --cached --quiet && exit 0

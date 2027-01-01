@@ -10,7 +10,7 @@ Compared with the maintained watchtower, [nicholas-fedor/watchtower v1.26.0](htt
 | `--interval`, `WATCHTOWER_POLL_INTERVAL`: seconds, default 86400 | `--interval`, `WATCHTOWER_INTERVAL`: a duration such as `1h`, which is the default |
 | `--schedule` with a cron expression, `TZ` | An [update window](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#an-update-window) for all apps (`WATCHTOWER_WINDOW=22:00-06:00`) or for one app, with `TZ` (new in 0.4). Or `--run-once` in a CronJob, which has a `timeZone` field. |
 | `--container-schedules` and a schedule label | The update window of the app: new images are still found every hour, only the update waits |
-| `--run-once`, always exit code 0 | `--run-once`, exit code 1 when the cluster could not be read |
+| `--run-once`, always exit code 0 | `--run-once`, [exit code 1](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#exit-codes) for a failed scan, partial coverage or unfinished work at the deadline |
 | `--update-on-start` | Not needed: the first run starts at once |
 | `--update-on-container-start` | Left out: a new app is looked at in the next run, and a new image waits for its cooldown |
 | `--monitor-only` still pulls the image | `--monitor-only` checks the registry and reports new images without starting an update. [Update now](https://github.com/Paulus1337/Watchtower-K8s/wiki/Settings#update-now) can override it once. |
@@ -28,7 +28,7 @@ Compared with the maintained watchtower, [nicholas-fedor/watchtower v1.26.0](htt
 | Dependencies between containers | Containers of one pod roll together. `--max-rollouts` defaults to one. An ordered [group](https://github.com/Paulus1337/Watchtower-K8s/wiki/Groups) counts as one rollout. |
 | Lifecycle hooks | Left out: they would need the right to run commands in your pods. Use init containers and the hooks of the pod. |
 | `copy-file` label | Not needed: use a ConfigMap, Secret or volume |
-| Compose jobs are not touched | Jobs and CronJobs are not followed; with the pull policy `Always` each run pulls the tag anyway |
+| Compose jobs are not touched | Jobs stay untouched. [Opt in to CronJob updates](https://github.com/Paulus1337/Watchtower-K8s/wiki/How-it-works#cronjobs) to manage the template for future runs, including cooldown and rollback. |
 | Updates itself | Only when you ask for it. The manifest of a release names one version by its digest, so a standard install never changes by itself. With a moving tag such as `latest` in its own Deployment it follows its own image like any other app: see [Install](https://github.com/Paulus1337/Watchtower-K8s/wiki/Install#update-watchtower-k8s-itself) for the price. |
 | Builds images from Git | Left out: use a CI system |
 | Versions and changelog links in messages | Messages can include old and new versions and a source link from the image metadata. |
